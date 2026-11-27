@@ -55,9 +55,15 @@ const BRIDGE_VERSION = (() => {
     return '0.0.0';
   }
 })();
+// The container distribution ships this optional icon next to the standalone bridge.
+const iconFile = path.join(__dirname, 'mcp-icon.png');
+const serverIcons = fs.existsSync(iconFile)
+  ? [{ src: 'data:image/png;base64,' + fs.readFileSync(iconFile).toString('base64'), mimeType: 'image/png' }]
+  : [];
 const SERVER_INFO = Object.freeze({
   name: 'thunderbird-mcp',
   version: BRIDGE_VERSION,
+  ...(serverIcons.length ? { icons: serverIcons } : {}),
 });
 
 const DEBUG = !!process.env.THUNDERBIRD_MCP_DEBUG;
