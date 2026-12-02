@@ -20,17 +20,22 @@ function snippet(name) {
 
 // Searches found production request/retry helpers in the bridge, but no HTTP
 // request test harness. Exercise those helpers through their production markers.
-function loadRequests({ candidates = 1 } = {}) {
+function loadRequests({ candidates = 1, profileRoots = [], inlineAttachmentPaths = async () => {} } = {}) {
   const requests = [];
   let candidateIndex = 0;
   const runtime = {
     Buffer,
     setTimeout,
+    process: { platform: process.platform },
+    inlineAttachmentPaths,
+    cachedCandidateList: Array.from({ length: candidates }, (_, index) => ({
+      data: { port: 21000 + index, token: 'a'.repeat(64), profileRoots: profileRoots[index] },
+    })),
     THUNDERBIRD_HOSTS: ['127.0.0.1'],
     CONNECTION_MAX_RETRIES: 0,
     CONNECTION_RETRY_DELAY_MS: 1000,
     readConnectionInfo: () => candidateIndex < candidates
-      ? { port: 8765 + candidateIndex, token: 'a'.repeat(64) }
+      ? runtime.cachedCandidateList[candidateIndex].data
       : null,
     advanceToNextCandidate() {
       candidateIndex++;
@@ -62,6 +67,7 @@ function loadRequests({ candidates = 1 } = {}) {
   };
   vm.createContext(runtime);
   vm.runInContext([
+    snippet('BRIDGE ATTACHMENT POLICY'),
     snippet('BRIDGE HTTP REQUEST HELPERS'),
     snippet('BRIDGE FORWARDING'),
   ].join('\n'), runtime);
@@ -112,6 +118,43 @@ const mailOperations = [
 ];
 
 describe('bridge request outcomes', () => {
+  it('preflights against verified profile metadata and preserves paths across candidate retries', async () => {
+    const profile = process.platform === 'win32' ? 'D:/profile' : '/profile';
+    const otherProfile = process.platform === 'win32' ? 'D:/other-profile' : '/other-profile';
+    const conversions = [];
+    const { runtime, requests } = loadRequests({
+      candidates: 2,
+      profileRoots: [[profile, '//server/share/profiles'], [null, otherProfile]],
+      inlineAttachmentPaths: async (args, options) => {
+        conversions.push({ attachments: [...args.attachments], roots: [...options.profileRoots] });
+        args.attachments = [{ name: 'report.pdf', base64: 'QQ==' }];
+      },
+    });
+    const message = toolCall('sendMail', { attachments: ['/documents/report.pdf'], profileRoots: ['/untrusted'] });
+    const pending = runtime.forwardToThunderbird(message);
+    await new Promise(setImmediate);
+    assert.deepEqual(conversions[0].attachments, ['/documents/report.pdf']);
+    assert.deepEqual(new Set(conversions[0].roots), new Set([profile + '/', otherProfile + '/']));
+    connect(requests[0], { pending: true });
+    requests[0].emit('error', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }));
+    await new Promise(setImmediate);
+    assert.equal(conversions.length, 2);
+    assert.deepEqual(conversions[1].attachments, ['/documents/report.pdf']);
+    assert.deepEqual(message.params.arguments.attachments, ['/documents/report.pdf']);
+    assert.equal(JSON.parse(requests[1].data).params.arguments.attachments[0].base64, 'QQ==');
+    finishResponse(requests[1]);
+    await pending;
+  });
+
+  it('returns attachment refusals without sending an HTTP request', async () => {
+    const { runtime, requests } = loadRequests({
+      inlineAttachmentPaths: async () => { throw new Error('Sensitive attachment path blocked'); },
+    });
+    const result = await runtime.forwardToThunderbird(toolCall('saveDraft', { attachments: ['/profile/report.pdf'] }));
+    assert.equal(result.error.code, -32602);
+    assert.equal(requests.length, 0);
+  });
+
   for (const [name, args, folderAdvice] of mailOperations) {
     it(`${name} ${JSON.stringify(args)} waits 150 seconds and reports an uncertain timeout`, async () => {
       const { runtime, requests } = loadRequests();
@@ -250,6 +293,127 @@ describe('bridge request outcomes', () => {
     requests[0].onTimeout();
     finishResponse(requests[0]);
     await assert.rejects(pending, /timed out.*outcome is unknown/);
+  });
+});
+
+describe('bridge response envelopes', () => {
+  for (const id of [1, 0, '1', '0', 'request-id', null]) {
+    it(`accepts a matching ${JSON.stringify(id)} response id`, async () => {
+      const { runtime, requests } = loadRequests();
+      const pending = runtime.forwardToThunderbird({ ...toolCall('listFolders'), id });
+      const expected = { jsonrpc: '2.0', id, result: {} };
+      finishResponse(requests[0], expected);
+      assert.deepEqual(JSON.parse(JSON.stringify(await pending)), expected);
+    });
+  }
+
+  for (const result of [null, false, 0, '', []]) {
+    it(`accepts a present result ${JSON.stringify(result)}`, async () => {
+      const { runtime, requests } = loadRequests();
+      const pending = runtime.forwardToThunderbird(toolCall('listFolders'));
+      const expected = { jsonrpc: '2.0', id: 1, result };
+      finishResponse(requests[0], expected);
+      assert.deepEqual(JSON.parse(JSON.stringify(await pending)), expected);
+    });
+  }
+
+  it('passes through a valid JSON-RPC error', async () => {
+    const { runtime, requests } = loadRequests();
+    const pending = runtime.forwardToThunderbird(toolCall('listFolders'));
+    const expected = { jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'Invalid params', data: {} } };
+    finishResponse(requests[0], expected);
+    assert.deepEqual(JSON.parse(JSON.stringify(await pending)), expected);
+  });
+
+  for (const [name, reply] of [
+    ['null', null],
+    ['array', [{ jsonrpc: '2.0', id: 1, result: {} }]],
+    ['string', 'not a response'],
+    ['number', 1],
+    ['boolean', true],
+    ['missing version', { id: 1, result: {} }],
+    ['wrong version', { jsonrpc: '1.0', id: 1, result: {} }],
+    ['missing id', { jsonrpc: '2.0', result: {} }],
+    ['wrong id', { jsonrpc: '2.0', id: 2, result: {} }],
+    ['string id for numeric request', { jsonrpc: '2.0', id: '1', result: {} }],
+    ['null id for numeric request', { jsonrpc: '2.0', id: null, result: {} }],
+    ['missing result and error', { jsonrpc: '2.0', id: 1 }],
+    ['both result and error', { jsonrpc: '2.0', id: 1, result: {}, error: { code: -32603, message: 'Error' } }],
+    ['null error', { jsonrpc: '2.0', id: 1, error: null }],
+    ['array error', { jsonrpc: '2.0', id: 1, error: [] }],
+    ['string error', { jsonrpc: '2.0', id: 1, error: 'Error' }],
+    ['missing error code', { jsonrpc: '2.0', id: 1, error: { message: 'Error' } }],
+    ['string error code', { jsonrpc: '2.0', id: 1, error: { code: '-32603', message: 'Error' } }],
+    ['fractional error code', { jsonrpc: '2.0', id: 1, error: { code: 0.5, message: 'Error' } }],
+    ['missing error message', { jsonrpc: '2.0', id: 1, error: { code: -32603 } }],
+    ['numeric error message', { jsonrpc: '2.0', id: 1, error: { code: -32603, message: 1 } }],
+  ]) {
+    it(`rejects ${name} without replaying the request`, async () => {
+      const { runtime, requests } = loadRequests({ candidates: 2 });
+      const pending = runtime.forwardToThunderbird(toolCall('saveDraft'));
+      finishResponse(requests[0], reply);
+      await assert.rejects(pending, new RegExp(`port ${runtime.cachedCandidateList[0].data.port}.*something that is not Thunderbird MCP`));
+      assert.equal(requests.length, 1);
+    });
+  }
+
+  it('does not coerce a numeric response id to a string request id', async () => {
+    const { runtime, requests } = loadRequests({ candidates: 2 });
+    const pending = runtime.forwardToThunderbird({ ...toolCall('listFolders'), id: '0' });
+    finishResponse(requests[0], { jsonrpc: '2.0', id: 0, result: {} });
+    await assert.rejects(pending, new RegExp(`port ${runtime.cachedCandidateList[0].data.port}.*something that is not Thunderbird MCP`));
+    assert.equal(requests.length, 1);
+  });
+
+  it('reports invalid JSON without logging the reply or trying another candidate', async () => {
+    const { runtime, requests } = loadRequests({ candidates: 2 });
+    const pending = runtime.forwardToThunderbird(toolCall('listFolders'));
+    const res = response(requests[0], { complete: true });
+    res.emit('data', Buffer.from('<html>private reply contents</html>'));
+    res.emit('end');
+    await assert.rejects(pending, (error) => {
+      assert.match(error.message, new RegExp(`port ${runtime.cachedCandidateList[0].data.port}.*something that is not Thunderbird MCP.*invalid JSON`));
+      assert.doesNotMatch(error.message, /private reply contents/);
+      return true;
+    });
+    assert.equal(requests.length, 1);
+  });
+
+  it('validates the envelope after the JSON sanitization fallback', async () => {
+    const { runtime, requests } = loadRequests();
+    const expected = { jsonrpc: '2.0', id: 1, result: {} };
+    runtime.sanitizeJson = (data) => {
+      assert.equal(data, 'needs sanitizing');
+      return JSON.stringify(expected);
+    };
+    const pending = runtime.forwardToThunderbird(toolCall('listFolders'));
+    const res = response(requests[0], { complete: true });
+    res.emit('data', Buffer.from('needs sanitizing'));
+    res.emit('end');
+    assert.deepEqual(JSON.parse(JSON.stringify(await pending)), expected);
+  });
+
+  it('rejects a malformed envelope from the JSON sanitization fallback', async () => {
+    const { runtime, requests } = loadRequests({ candidates: 2 });
+    runtime.sanitizeJson = () => JSON.stringify({ jsonrpc: '2.0', id: '1', result: {} });
+    const pending = runtime.forwardToThunderbird(toolCall('listFolders'));
+    const res = response(requests[0], { complete: true });
+    res.emit('data', Buffer.from('needs sanitizing'));
+    res.emit('end');
+    await assert.rejects(pending, new RegExp(`port ${runtime.cachedCandidateList[0].data.port}.*something that is not Thunderbird MCP`));
+    assert.equal(requests.length, 1);
+  });
+
+  it('names the selected port after a 403 advances to another candidate', async () => {
+    const { runtime, requests } = loadRequests({ candidates: 3 });
+    const pending = runtime.forwardToThunderbird(toolCall('listFolders'));
+    const rejected = response(requests[0], { statusCode: 403, complete: true });
+    rejected.emit('end');
+    await new Promise(setImmediate);
+    assert.equal(requests.length, 2);
+    finishResponse(requests[1], { error: 'not a JSON-RPC response' });
+    await assert.rejects(pending, new RegExp(`port ${runtime.cachedCandidateList[1].data.port}.*something that is not Thunderbird MCP`));
+    assert.equal(requests.length, 2);
   });
 });
 

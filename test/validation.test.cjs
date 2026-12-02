@@ -18,6 +18,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { makeDirectSendPrefs, prefTypes, clearOriginalRawFixture } = require('./helpers/direct-send-prefs.cjs');
 
 const apiSource = fs.readFileSync(
   path.resolve(__dirname, '../extension/mcp_server/api.js'),
@@ -34,6 +35,7 @@ function getMarkedApiSnippet(startMarker, endMarker) {
 
 function loadProductionAttachmentValidation(overrides = {}) {
   const sandbox = {
+    ...clearOriginalRawFixture,
     getConfiguredGetMessagesLimit: () => 20,
     _tempAttachFiles: new Set(),
     _tempFileCounter: 0,
@@ -45,7 +47,10 @@ function loadProductionAttachmentValidation(overrides = {}) {
   vm.runInContext([
     getMarkedApiSnippet('// BEGIN INLINE ATTACHMENT BASE64 HELPERS', '// END INLINE ATTACHMENT BASE64 HELPERS'),
     getMarkedApiSnippet('// BEGIN SENSITIVE ATTACHMENT PATH HELPERS', '// END SENSITIVE ATTACHMENT PATH HELPERS'),
+    getMarkedApiSnippet('// BEGIN THUNDERBIRD PROFILE ROOTS', '// END THUNDERBIRD PROFILE ROOTS'),
     getMarkedApiSnippet('// BEGIN NATIVE ATTACHMENT CONVERSION', '// END NATIVE ATTACHMENT CONVERSION'),
+    getMarkedApiSnippet('// BEGIN DIRECT SEND ENCRYPTION GUARD', '// END DIRECT SEND ENCRYPTION GUARD'),
+    getMarkedApiSnippet('// BEGIN DIRECT SEND ORIGINAL GUARD', '// END DIRECT SEND ORIGINAL GUARD'),
     getMarkedApiSnippet('// BEGIN OUTBOUND MAIL TOOLS', '// END OUTBOUND MAIL TOOLS'),
     getMarkedApiSnippet('// BEGIN OUTBOUND ATTACHMENT LIMITS', '// END OUTBOUND ATTACHMENT LIMITS'),
     getMarkedApiSnippet('// BEGIN CONTACT FIELD CONSTANTS', '// END CONTACT FIELD CONSTANTS'),
@@ -618,6 +623,7 @@ function makeMockLocalFile(attachmentPath, options = {}) {
     leafName: attachmentPath.split(/[\\/]/).pop(),
     parent: options.parent || null,
     clone() { return makeMockLocalFile(this.path, options); },
+    initWithPath(value) { this.path = value; },
     isReadable() {
       if (options.readError) throw options.readError;
       this.resolved = true;
@@ -1570,6 +1576,9 @@ describe('Attachment policy parity', () => {
     '/tmp/id_custom', '/tmp/server.pem', '/tmp/private.key', '/tmp/a.p12', '/tmp/a.pfx', '/tmp/a.kdbx',
     '/tmp/login.keychain-db', '/tmp/key4.db', '/tmp/logins.json', '/tmp/Web Data', '/tmp/Local State',
     '/tmp/Login Data', '/tmp/signons.sqlite', '/tmp/prefs.js',
+    '/documents/server.ppk', '/documents/client.ovpn', '/documents/release.jks', '/documents/release.keystore',
+    '/documents/AuthKey.p8', '/documents/passwords.kdb', '/documents/wallet.dat',
+    '/home/user/snap/chromium/common/chromium/Default/Local Storage/data',
     '\\\\server\\share\\file.txt', '//server/share/file.txt', '\\\\?\\C:\\file.txt', '\\\\.\\C:\\file.txt', '//?/C:/file.txt', '//./C:/file.txt',
     ...WINDOWS_RESERVED_NAME_PATHS, ...WINDOWS_SHORT_NAME_PATHS,
   ]) {
@@ -1616,6 +1625,76 @@ describe('Attachment policy parity', () => {
       assert.equal(bridge.isSensitiveFilePath(file), false);
     }
   });
+
+  for (const windows of [false, true]) {
+    it(`protects runtime profile roots at component boundaries in both runtimes (windows=${windows})`, () => {
+      const base = windows ? 'D:/Custom' : '/custom';
+      const policy = { windows, profileRoots: [base + '/active', base + '/profiles/'] };
+      for (const check of [isSensitiveFilePath, bridge.isSensitiveFilePath]) {
+        for (const file of ['/active', '/active/abook.sqlite', '/active/Mail/Inbox', '/profiles/another/abook.sqlite']) {
+          assert.equal(check(base + file, policy), true, file);
+        }
+        assert.equal(check(base + '/active-backup/report.pdf', policy), false);
+        assert.equal(check(base + '/profiles-other/report.pdf', policy), false);
+        assert.equal(check(base + '/documents/report.pdf', policy), false);
+        assert.equal(check(base.toUpperCase() + '/ACTIVE/abook.sqlite', policy), windows);
+        if (windows) assert.equal(check('d:\\Custom\\active\\abook.sqlite', policy), true);
+      }
+    });
+  }
+
+  it('never exempts a runtime profile merely because it has an export layout', () => {
+    const exportRoot = '/custom/profile/thunderbird-mcp';
+    const policy = { exportRoots: [exportRoot], profileRoots: ['/custom/profile'] };
+    for (const check of [isSensitiveFilePath, bridge.isSensitiveFilePath]) {
+      assert.equal(check(exportRoot + '/message_1/report.pdf', policy), true);
+    }
+  });
+
+  it('protects case variants on macOS without changing Linux or POSIX path syntax', () => {
+    const profileRoots = ['/custom/Profile'];
+    for (const check of [isSensitiveFilePath, bridge.isSensitiveFilePath]) {
+      assert.equal(check('/custom/profile/abook.sqlite', { profileRoots, profileCaseInsensitive: true }), true);
+      assert.equal(check('/custom/profile/report.pdf', { profileRoots, profileCaseInsensitive: false }), false);
+      assert.equal(check('/custom/profile-notes/report.pdf', { profileRoots, profileCaseInsensitive: true }), false);
+      assert.equal(check('/documents/report:2026.pdf', { profileRoots, profileCaseInsensitive: true }), false);
+    }
+  });
+
+  for (const profileRoots of [undefined, null, 'bad', {}, [null], ['relative'], ['/valid', 7], ['/valid/../other'], ['/valid\0bad']]) {
+    it(`retains static policy with absent or malformed profile metadata: ${JSON.stringify(profileRoots)}`, () => {
+      for (const check of [isSensitiveFilePath, bridge.isSensitiveFilePath]) {
+        assert.equal(check('/documents/report.pdf', { profileRoots }), false);
+        assert.equal(check('/documents/secret.ppk', { profileRoots }), true);
+      }
+    });
+  }
+
+  it('keeps valid roots on either side of an unsupported entry in both runtimes', () => {
+    for (const windows of [false, true]) {
+      const base = windows ? 'D:/Mail' : '/mail';
+      for (const rejected of [null, 7, {}, '', 'relative', base + '/bad\0root', base + '/./bad',
+        base + '/other/../bad', '\\\\server\\share', '//server/share']) {
+        const policy = { windows, profileRoots: [base + '/first', rejected, base + '/last'] };
+        for (const check of [isSensitiveFilePath, bridge.isSensitiveFilePath]) {
+          assert.equal(check(base + '/first/abook.sqlite', policy), true);
+          assert.equal(check(base + '/last/Mail/Inbox', policy), true);
+          assert.equal(check(base + '/documents/report.pdf', policy), false);
+          assert.equal(check(base + '/credential.ppk', policy), true);
+          assert.equal(check('//server/share/file.txt', policy), true);
+        }
+      }
+    }
+  });
+
+  it('does not refuse ordinary files that resemble newly protected names', () => {
+    for (const check of [isSensitiveFilePath, bridge.isSensitiveFilePath]) {
+      for (const file of ['/documents/release.jks.txt', '/documents/wallet.dat.pdf',
+        '/documents/keystore-notes.txt', '/home/user/snap/chromium/common/chromium-notes/report.pdf']) {
+        assert.equal(check(file), false, file);
+      }
+    }
+  });
 });
 
 // Uses the production conversion and mail entry points with in-memory XPCOM
@@ -1647,16 +1726,26 @@ function makeOutboundMailRuntime(options = {}) {
       return options.files?.get(filePath) || makeMockLocalFile(filePath, { exists: !filePath.includes('missing'), normalizedPath });
     },
     Services: {
+      prefs: makeDirectSendPrefs(),
       appinfo: { OS: options.os || 'Linux' },
-      dirsvc: { get() { state.dirCalls++; return tempFile(options.tmpDir || '/temporary'); } },
+      dirsvc: { get(key) {
+        state.dirCalls++;
+        if (key === 'TmpD') return tempFile(options.tmpDir || '/temporary');
+        const directory = options.profileDirectories?.[key];
+        if (!directory) throw new Error('directory unavailable');
+        return directory.clone();
+      } },
       io: { newFileURI: file => ({ spec: 'file://' + file.path }) },
     },
     Ci: {
+      nsIPrefBranch: prefTypes,
+      nsITimer: { TYPE_ONE_SHOT: 0 },
       nsIMsgCompType: { New: 0, Reply: 1, ReplyAll: 2, ForwardInline: 3 },
       nsIMsgCompDeliverMode: { Now: 0, SaveAsDraft: 1 },
       nsIFile: { DIRECTORY_TYPE: 1 },
     },
     Cc: {
+      '@mozilla.org/timer;1': { createInstance: () => ({ initWithCallback() {}, cancel() {} }) },
       '@mozilla.org/messengercompose/attachment;1': { createInstance: () => new Proxy({}, {
         set(target, prop, value) {
           if (options.descriptorError && prop === 'name' && value === 'broken.pdf') throw new Error('invalid native attachment');
@@ -1688,22 +1777,40 @@ function makeOutboundMailRuntime(options = {}) {
     readRequestBody: req => req.body,
     isToolEnabled: () => true,
     isSkipReviewBlocked: () => false,
-    setComposeIdentity(params) { params.identity = {}; },
+    setComposeIdentity(params) { params.identity = { key: 'sender' }; },
     resolveComposeFormat: () => ({ useHtml: false, format: 0 }),
     buildBodyWithSignature: body => body || '',
     findMessage: () => ({ msgHdr: {}, folder: { server: {}, getUriForMsg: () => 'message://fixture' } }),
+    getDirectQuoteContent: () => ({ body: 'Original text' }),
     sendMessageDirectly(_fields, _identity, _descs, _uri, _type, mode) {
       if (mode === 1) state.drafts++; else state.sent++;
       return Promise.resolve({ success: true });
     },
     openComposeWindowWithCustomizations() { state.windows++; return Promise.resolve({ success: true }); },
-    ChromeUtils: { importESModule() { state.mimeReads++; throw new Error('unexpected MIME read'); } },
+    ChromeUtils: { importESModule() {
+      return {
+        MsgHdrToMimeMessage(msgHdr, _listener, callback) {
+          state.mimeReads++;
+          callback(msgHdr, { contentType: 'text/plain', body: 'Original text' });
+        },
+      };
+    } },
   });
+  // Both send paths must trip the existing no-send assertions.
+  runtime.sendThroughCompose = runtime.sendMessageDirectly;
   runtime._tempAttachFiles.add('/prior-call.txt');
   return { runtime, state };
 }
 
 describe('Outbound attachment failures are atomic', () => {
+  it('observes a successful compose send with the same counter used by no-send assertions', async () => {
+    const { runtime, state } = makeOutboundMailRuntime();
+    const result = await runtime.composeMail('to@example.com', 'subject', 'body', null, null, false, null, [], true);
+    assert.equal(result.success, true);
+    assert.equal(state.sent, 1);
+    assert.equal(state.drafts + state.windows + state.mimeReads, 0);
+  });
+
   const calls = [
     ['sendMail direct', (r, a) => r.composeMail('to@example.com', 'subject', 'body', null, null, false, null, a, true)],
     ['sendMail review', (r, a) => r.composeMail('to@example.com', 'subject', 'body', null, null, false, null, a, false)],
@@ -1727,7 +1834,7 @@ describe('Outbound attachment failures are atomic', () => {
         assert.equal(state.sent, 0);
         assert.equal(state.drafts, 0);
         assert.equal(state.windows, 0);
-        assert.equal(state.mimeReads, 0);
+        assert.equal(state.mimeReads, /^(replyToMessage|forwardMessage) direct$/.test(name) ? 1 : 0);
         assert.equal(state.created.size, 0);
         assert.equal(state.removed.length, 1);
         assert.deepEqual(Array.from(runtime._tempAttachFiles), ['/prior-call.txt']);
@@ -1742,7 +1849,8 @@ describe('Outbound attachment failures are atomic', () => {
         { name: 'inline.txt', base64: 'QQ==' }, '/home/user/Documents/broken.pdf',
       ]);
       assert.match(result.error, /broken.pdf.*invalid native attachment/);
-      assert.equal(state.sent + state.drafts + state.windows + state.mimeReads, 0);
+      assert.equal(state.sent + state.drafts + state.windows, 0);
+      assert.equal(state.mimeReads, /^(replyToMessage|forwardMessage) direct$/.test(name) ? 1 : 0);
       assert.equal(state.created.size, 0);
       assert.equal(state.removed.length, 1);
     });
@@ -1772,6 +1880,72 @@ describe('Outbound attachment failures are atomic', () => {
       assert.equal(state.fileCalls, 0);
       assert.equal(state.created.size, 0);
     }
+  });
+
+  for (const os of ['Linux', 'Darwin', 'WINNT']) {
+    it(`keeps a local profile protected alongside a UNC profiles root on ${os}`, () => {
+      const profile = os === 'WINNT' ? 'D:/Mail/active' : '/mail/active';
+      for (const uncRoot of ['\\\\server\\share\\profiles', '//server/share/profiles']) {
+        const { runtime, state } = makeOutboundMailRuntime({ os, profileDirectories: {
+          ProfD: makeMockLocalFile(profile), DefProfRt: makeMockLocalFile(uncRoot),
+        } });
+        assert.throws(() => runtime.filePathsToAttachDescs([profile + '/abook.sqlite']), /sensitive path blocked/);
+        assert.throws(() => runtime.filePathsToAttachDescs([uncRoot + '/other/abook.sqlite']), /sensitive path blocked/);
+        assert.equal(state.fileCalls, 0);
+        assert.equal(state.sent + state.drafts + state.windows, 0);
+        assert.equal(runtime.filePathsToAttachDescs([profile + '-documents/report.pdf']).descs.length, 1);
+      }
+    });
+
+    it(`preserves valid profile entries around malformed ones during conversion on ${os}`, () => {
+      const base = os === 'WINNT' ? 'D:/Mail' : '/mail';
+      for (const rejected of [null, 7, {}, '', 'relative/profile', base + '/bad\0root',
+        base + '/other/../profile', base + '/./profile']) {
+        const { runtime, state } = makeOutboundMailRuntime({ os });
+        runtime.getThunderbirdProfileRoots = () => [base + '/first', rejected, base + '/last'];
+        for (const file of [base + '/first/abook.sqlite', base + '/last/Mail/Inbox', base + '/credential.ppk']) {
+          assert.throws(() => runtime.filePathsToAttachDescs([file]), /sensitive path blocked/,
+            `${file}, rejected=${JSON.stringify(rejected)}`);
+        }
+        assert.equal(state.fileCalls, 0);
+        assert.equal(runtime.filePathsToAttachDescs([base + '/documents/report.pdf']).descs.length, 1);
+      }
+    });
+
+    it(`refuses lexical and canonical runtime profiles through outbound conversion on ${os}`, () => {
+      const base = os === 'WINNT' ? 'D:/Custom' : '/custom';
+      const profile = base + '/profile';
+      const profiles = base + '/profiles';
+      const canonical = base + '/canonical';
+      const canonicalProfiles = base + '/canonical-profiles';
+      const profileDirectories = {
+        ProfD: makeMockLocalFile(profile, { normalizedPath: os === 'WINNT' ? profile : canonical, target: canonical }),
+        DefProfRt: makeMockLocalFile(profiles, { normalizedPath: os === 'WINNT' ? profiles : canonicalProfiles, target: canonicalProfiles }),
+      };
+      const { runtime, state } = makeOutboundMailRuntime({ os, profileDirectories });
+      for (const root of [profile, profiles, canonical, canonicalProfiles]) {
+        assert.throws(() => runtime.filePathsToAttachDescs([root + '/abook.sqlite']), /sensitive path blocked/);
+        if (os !== 'Linux') {
+          assert.throws(() => runtime.filePathsToAttachDescs([root.toUpperCase() + '/abook.sqlite']), /sensitive path blocked/);
+        }
+      }
+      assert.equal(state.fileCalls, 0);
+      assert.equal(state.sent + state.drafts + state.windows, 0);
+      assert.equal(runtime.filePathsToAttachDescs([profile + '-documents/report.pdf']).descs.length, 1);
+      const exported = runtime.ensureAttachmentDir('message_1');
+      exported.append('report.pdf');
+      assert.equal(runtime.filePathsToAttachDescs([exported.path]).descs.length, 1);
+    });
+  }
+
+  it('refuses a path that normalizes into a runtime profile', () => {
+    const profile = '/custom/profile';
+    const alias = '/documents/report.pdf';
+    const { runtime } = makeOutboundMailRuntime({
+      profileDirectories: { ProfD: makeMockLocalFile(profile) },
+      files: new Map([[alias, makeMockLocalFile(alias, { normalizedPath: profile + '/abook.sqlite' })]]),
+    });
+    assert.throws(() => runtime.filePathsToAttachDescs([alias]), /sensitive path blocked/);
   });
 
   it('rejects Windows streams and trailing dots/spaces before touching nsIFile or TmpD', () => {
@@ -1894,7 +2068,8 @@ describe('Outbound attachment failures are atomic', () => {
         assert.equal(state.fileCalls, 1);
         assert.equal(state.removed.length, 1);
         assert.equal(state.created.size, 0);
-        assert.equal(state.sent + state.drafts + state.windows + state.mimeReads, 0);
+        assert.equal(state.sent + state.drafts + state.windows, 0);
+        assert.equal(state.mimeReads, skipReview && ['replyToMessage', 'forwardMessage'].includes(name) ? 1 : 0);
       });
     }
   }

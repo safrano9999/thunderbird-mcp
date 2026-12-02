@@ -7,7 +7,7 @@
 // addon_parent is a sandbox, not a window or a system ES module. These names
 // are supported by xpc::GlobalProperties in js/xpconnect/src/Sandbox.cpp.
 try {
-  Cu.importGlobalProperties(["DOMParser", "atob", "btoa", "TextDecoder"]);
+  Cu.importGlobalProperties(["DOMParser", "atob", "btoa", "TextDecoder", "TextEncoder"]);
 } catch (e) {
   console.warn("thunderbird-mcp: failed to import Experiment globals:", e);
 }
@@ -70,6 +70,7 @@ function ensureFreshConnectionInfo({
   port,
   token,
   expectedPid,
+  expectedProfileRoots,
   readConnectionInfo,
   writeConnectionInfo,
   onCheckError,
@@ -81,7 +82,8 @@ function ensureFreshConnectionInfo({
       data &&
       data.port === port &&
       data.token === token &&
-      data.pid === expectedPid
+      data.pid === expectedPid &&
+      JSON.stringify(data.profileRoots) === JSON.stringify(expectedProfileRoots)
     ) {
       return current.path;
     }
@@ -93,6 +95,150 @@ function ensureFreshConnectionInfo({
   return writeConnectionInfo(port, token);
 }
 // END CONNECTION INFO REFRESH HELPERS
+
+// BEGIN LISTENER OWNERSHIP HELPERS
+const LISTENER_PROBE_TIMEOUT_MS = 3000;
+const LISTENER_PROBE_MAX_BYTES = 4096;
+
+function classifyListenerProbe({ observed, status, unproxied, completeHead }) {
+  if (observed) return "ours";
+  // Gecko substitutes 200 for missing/invalid status codes. Even a complete
+  // header event cannot distinguish those from a real 200, so keep that port.
+  if (completeHead === true && unproxied === true && Number.isInteger(status) &&
+      status >= 100 && status <= 599 && status !== 200) {
+    return "foreign";
+  }
+  return "inconclusive";
+}
+
+// A successful bind need not mean that a new connection reaches this listener.
+// This request has its own nonce and never receives the MCP authentication token.
+function probeListenerOwnership({ server, port, NetUtil, generateNonce, startup }) {
+  return new Promise((resolve) => {
+    let channel = null;
+    let timer = null;
+    let activityDistributor = null;
+    let activityObserver = null;
+    let probePath = null;
+    let observed = false;
+    let status = null;
+    let unproxied = false;
+    let completeHead = false;
+    let receivedBytes = 0;
+    let settled = false;
+    const finish = (failed = false) => {
+      if (settled) return;
+      settled = true;
+      startup.cancelProbe = null;
+      try { timer?.cancel(); } catch { failed = true; }
+      try { if (activityObserver) activityDistributor.removeObserver(activityObserver); } catch { failed = true; }
+      try { channel?.cancel(Cr.NS_BINDING_ABORTED); } catch { failed = true; }
+      try {
+        if (probePath) server.registerPathHandler(probePath, null);
+      } catch { failed = true; }
+      resolve(classifyListenerProbe({ observed, status: failed ? null : status, unproxied, completeHead }));
+    };
+    startup.cancelProbe = () => finish(true);
+    try {
+      if (startup.cancelled) {
+        finish(true);
+        return;
+      }
+      probePath = `/thunderbird-mcp-probe/${generateNonce()}`;
+      const body = generateNonce();
+      server.registerPathHandler(probePath, (req, res) => {
+        if (!settled && req.method === "GET" && req.path === probePath) observed = true;
+        res.setStatusLine("1.1", 200, "OK");
+        res.setHeader("Content-Type", "text/plain", false);
+        res.setHeader("Cache-Control", "no-store", false);
+        res.write(body);
+      });
+      channel = NetUtil.newChannel({
+        uri: `http://127.0.0.1:${port}${probePath}`,
+        loadUsingSystemPrincipal: true,
+      });
+      // LOAD_FRESH_CONNECTION requires LOAD_INITIAL_DOCUMENT_URI in Necko.
+      channel.loadFlags |= Ci.nsIRequest.LOAD_ANONYMOUS |
+        Ci.nsIRequest.LOAD_BYPASS_CACHE | Ci.nsIRequest.INHIBIT_CACHING |
+        Ci.nsIRequest.LOAD_FRESH_CONNECTION | Ci.nsIChannel.LOAD_INITIAL_DOCUMENT_URI;
+      const httpChannel = channel.QueryInterface(Ci.nsIHttpChannel);
+      httpChannel.requestMethod = "GET";
+      httpChannel.redirectionLimit = 0;
+      httpChannel.setRequestHeader("Connection", "close", false);
+      activityDistributor = Cc["@mozilla.org/network/http-activity-distributor;1"].getService(Ci.nsIHttpActivityDistributor);
+      activityObserver = {
+        QueryInterface: ChromeUtils.generateQI(["nsIHttpActivityObserver"]),
+        isActive: true,
+        observeActivity(subject, type, subtype) {
+          if (settled || type !== Ci.nsIHttpActivityObserver.ACTIVITY_TYPE_HTTP_TRANSACTION ||
+              subtype !== Ci.nsIHttpActivityObserver.ACTIVITY_SUBTYPE_RESPONSE_HEADER) return;
+          try {
+            // nsHttpTransaction::ProcessData emits this after receiving the
+            // response head; Close's EOF repair does not. The event's text is
+            // normalized, so use its occurrence, not its reconstructed text.
+            if (subject.QueryInterface(Ci.nsIChannel) === channel) completeHead = true;
+          } catch { /* Unmatched activity supplies no evidence. */ }
+        },
+        observeConnectionActivity() {},
+      };
+      activityDistributor.addObserver(activityObserver);
+      timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+      timer.initWithCallback(() => finish(), LISTENER_PROBE_TIMEOUT_MS, Ci.nsITimer.TYPE_ONE_SHOT);
+      channel.asyncOpen({
+        QueryInterface: ChromeUtils.generateQI(["nsIStreamListener"]),
+        onStartRequest(request) {
+          if (settled) return;
+          try {
+            const http = request.QueryInterface(Ci.nsIHttpChannel);
+            const major = {}, minor = {};
+            request.QueryInterface(Ci.nsIHttpChannelInternal).getResponseVersion(major, minor);
+            // HTTP/0.9 can have a synthetic 200 without any status line.
+            if (major.value !== 1 || (minor.value !== 0 && minor.value !== 1)) {
+              finish(true);
+              return;
+            }
+            status = http.responseStatus;
+            unproxied = request.QueryInterface(Ci.nsIProxiedChannel).proxyInfo === null;
+            // Necko parses headers before this callback. Charge them to our
+            // budget before consuming any body; never buffer the whole reply.
+            receivedBytes = `HTTP/${major.value}.${minor.value} ${status} ${http.responseStatusText}\r\n\r\n`.length;
+            http.visitResponseHeaders({
+              QueryInterface: ChromeUtils.generateQI(["nsIHttpHeaderVisitor"]),
+              visitHeader(name, value) {
+                receivedBytes += name.length + value.length + 4;
+                if (receivedBytes >= LISTENER_PROBE_MAX_BYTES) throw Cr.NS_BINDING_ABORTED;
+              },
+            });
+            if (receivedBytes >= LISTENER_PROBE_MAX_BYTES) finish();
+          } catch {
+            finish(receivedBytes < LISTENER_PROBE_MAX_BYTES);
+          }
+        },
+        onDataAvailable(_request, stream, _offset, count) {
+          if (settled) return;
+          try {
+            const readCount = Math.min(count, LISTENER_PROBE_MAX_BYTES - receivedBytes);
+            const bytes = NetUtil.readInputStreamToString(stream, readCount);
+            receivedBytes += bytes.length;
+            if (bytes.length !== readCount) finish(true);
+            else if (receivedBytes >= LISTENER_PROBE_MAX_BYTES || readCount < count) finish();
+          } catch {
+            finish(true);
+          }
+        },
+        onStopRequest() {
+          // Activity delivery can trail onStopRequest. Keep the existing
+          // deadline for a possible foreign response without head evidence;
+          // the observer only records it, avoiding cleanup during delivery.
+          if (observed || completeHead || !unproxied || status === 200) finish();
+        },
+      });
+    } catch {
+      finish(true);
+    }
+  });
+}
+// END LISTENER OWNERSHIP HELPERS
 
 // BEGIN CONTACT FIELD HELPERS
 // BEGIN CONTACT FIELD CONSTANTS
@@ -731,7 +877,13 @@ const _tempAttachFiles = new Set();
 // original message never bind two observers to the same compose window
 // (which would double-inject the body/attachments).
 // WeakSet so entries are collected automatically when the window is destroyed.
+// BEGIN COMPOSE WINDOW CLAIM STATE
 const _claimedComposeWindows = new WeakSet();
+// Native forwards create their own compose params asynchronously. Allow only
+// one unclaimed opening per type, including a bounded recovery period for an
+// abandoned opening. Exact header tokens keep late windows ineligible afterward.
+const _composeWindowOpenClaims = new Map();
+// END COMPOSE WINDOW CLAIM STATE
 // BEGIN INLINE ATTACHMENT BASE64 HELPERS
 // Require canonical RFC 4648 base64: complete quartets with padding only in
 // the final quartet. In particular, do not silently discard invalid bytes.
@@ -970,6 +1122,9 @@ const SENSITIVE_ATTACHMENT_PATTERNS = [
   /\.key$/,
   /\.asc$/,
   /\.gpg$/,
+  /\.(ppk|ovpn|jks|keystore|p8|kdb)$/,
+  /(^|\/)wallet\.dat$/,
+  /\/snap\/chromium\/common\/chromium(\/|$)/,
   // Linux / macOS system directories
   /^\/etc\//,
   /^\/proc\//,
@@ -1035,7 +1190,24 @@ function getWindowsTempPrefixLength(parts, exportRoots) {
   return prefixLength;
 }
 
-function isSensitiveFilePath(attachmentPath, { windows = false, exportRoots = [] } = {}) {
+// Keep every usable root independently; an unsupported entry cannot remove
+// another root's protection. Older peers retain the static policy; runtime
+// profile protection needs both upgraded.
+function normalizeAttachmentProfileRoots(profileRoots, windows = false) {
+  const roots = typeof profileRoots === 'function' ? profileRoots() : profileRoots;
+  if (!Array.isArray(roots)) return [];
+  const normalized = [];
+  for (const root of roots) {
+    if (typeof root !== 'string' || root.includes('\0')) continue;
+    const nativeRoot = windows ? root.replace(/\\/g, '/').toLowerCase() : root;
+    if ((windows ? !/^[a-z]:\//.test(nativeRoot) : !nativeRoot.startsWith('/')) ||
+        nativeRoot.startsWith('//') || nativeRoot.split('/').some(part => part === '.' || part === '..')) continue;
+    normalized.push(nativeRoot.replace(/\/+/g, '/').replace(/\/$/, '') + '/');
+  }
+  return [...new Set(normalized)];
+}
+
+function isSensitiveFilePath(attachmentPath, { windows = false, exportRoots = [], profileRoots = [], profileCaseInsensitive = windows } = {}) {
   if (typeof attachmentPath !== 'string' || !attachmentPath) return false;
   const normalized = attachmentPath.replace(/\\/g, '/').toLowerCase();
   const parts = normalized.split('/');
@@ -1044,6 +1216,12 @@ function isSensitiveFilePath(attachmentPath, { windows = false, exportRoots = []
   // Traversal must never gain the export-directory exemption.
   if (parts.some(part => part === '.' || part === '..')) return true;
   if (SENSITIVE_ATTACHMENT_PATTERNS.some(re => re.test(normalized))) return true;
+  const nativePath = windows ? normalized : attachmentPath;
+  const profilePath = profileCaseInsensitive ? nativePath.toLowerCase() : nativePath;
+  if (normalizeAttachmentProfileRoots(profileRoots, windows).some(root => {
+    const prefix = profileCaseInsensitive ? root.toLowerCase() : root;
+    return profilePath === prefix.slice(0, -1) || profilePath.startsWith(prefix);
+  })) return true;
   // Refuse short names outside the trusted temp prefix. Roots are resolved only
   // after the network-namespace patterns above have passed.
   if (windows && parts.some(part => WINDOWS_SHORT_NAME.test(part))) {
@@ -1057,6 +1235,51 @@ function isSensitiveFilePath(attachmentPath, { windows = false, exportRoots = []
   return false;
 }
 // END SENSITIVE ATTACHMENT PATH HELPERS
+
+// BEGIN THUNDERBIRD PROFILE ROOTS
+function getThunderbirdProfileRoots() {
+  const roots = new Set();
+  for (const key of ["ProfD", "DefProfRt"]) {
+    try {
+      const file = Services.dirsvc.get(key, Ci.nsIFile);
+      roots.add(file.path);
+      const canonical = file.clone();
+      canonical.normalize();
+      // Windows normalize() only normalizes syntax. As in attachment
+      // validation, resolve each ancestor before inspecting its target.
+      if (Services.appinfo?.OS === "WINNT") {
+        const seen = new Set();
+        for (;;) {
+          const current = canonical.path.replace(/\\/g, "/").toLowerCase();
+          if (seen.has(current)) throw new Error("Profile path resolution cycle");
+          seen.add(current);
+          const suffix = [];
+          let redirected = false;
+          for (let component = canonical.clone(); component; component = component.parent) {
+            if (!component.isReadable()) throw new Error("Profile path resolution failed");
+            const target = component.target;
+            if (!target) throw new Error("Profile path target unavailable");
+            if (target.replace(/\\/g, "/").toLowerCase() !== component.path.replace(/\\/g, "/").toLowerCase()) {
+              canonical.initWithPath(target);
+              for (const part of suffix.reverse()) canonical.append(part);
+              redirected = true;
+              break;
+            }
+            suffix.push(component.leafName);
+          }
+          // A target can itself have redirected ancestors; resolve it again.
+          if (!redirected) break;
+        }
+      }
+      roots.add(canonical.path);
+    } catch {
+      // Some directory providers cannot resolve a root. Keep any lexical
+      // location already obtained, and retain the static policy regardless.
+    }
+  }
+  return [...roots].filter(root => typeof root === "string" && root.length > 0);
+}
+// END THUNDERBIRD PROFILE ROOTS
 let _tempFileCounter = 0;
 const DEFAULT_MAX_RESULTS = 50;
 const PREF_ALLOWED_ACCOUNTS = "extensions.thunderbird-mcp.allowedAccounts";
@@ -1922,6 +2145,10 @@ function sanitizeToolResultText(value, key = "") {
 
 var mcpServer = class extends ExtensionCommon.ExtensionAPI {
   getAPI(context) {
+    // BEGIN SERVER INSTANCE STATE
+    const serverLifecycle = this._serverLifecycle ??= { shutdown: false };
+    const SERVER_START_CANCELLED = "Server startup cancelled";
+    // END SERVER INSTANCE STATE
     const extensionRoot = context.extension.rootURI;
     const resourceName = "thunderbird-mcp";
 
@@ -2026,7 +2253,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
         organization: { type: "string", description: "Organization or company name" },
         title: { type: "string", description: "Job title" },
         note: { type: "string", description: "Contact note; may contain multiple lines" },
-        birthday: { type: "string", description: "Birthday as YYYY-MM-DD or --MM-DD when the year is unknown" },
+        birthday: { type: "string", description: "Birthday as YYYY-MM-DD, or --MM-DD when the year is unknown. Some CardDAV servers drop a year-less birthday on sync, which leaves the contact with no birthday." },
       };
       return [
       {
@@ -2926,6 +3153,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
       }
     }
 
+    // BEGIN CONNECTION INFO READER
     function readConnectionInfo() {
       const tmpDir = Services.dirsvc.get("TmpD", Ci.nsIFile);
       tmpDir.append("thunderbird-mcp");
@@ -2940,10 +3168,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
       const sis = Cc["@mozilla.org/scriptableinputstream;1"]
         .createInstance(Ci.nsIScriptableInputStream);
       sis.init(fis);
-      const text = sis.read(sis.available());
+      const raw = sis.read(sis.available());
       sis.close();
+      const text = new TextDecoder("utf-8").decode(Uint8Array.from(raw, c => c.charCodeAt(0)));
       return { path: connFile.path, data: JSON.parse(text) };
     }
+    // END CONNECTION INFO READER
 
     /**
      * Remove the connection info file during startup or shutdown cleanup.
@@ -2966,10 +3196,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
       mcpServer: {
         // BEGIN SERVER LIFECYCLE
         start: async function() {
+          if (serverLifecycle.shutdown) return { success: false, error: SERVER_START_CANCELLED };
           // Guard against double-start on extension reload (port conflict)
           if (globalThis.__tbMcpStartPromise) {
             return await globalThis.__tbMcpStartPromise;
           }
+          const startup = { cancelled: false, cancelProbe: null };
+          globalThis.__tbMcpStartup = startup;
           const startPromise = (async () => {
           let startedServer = null;
           try {
@@ -3230,6 +3463,27 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // END SEARCH RESULT HELPERS
 
             // BEGIN CONNECTION INFO WRITER
+            // Keep within the read limit of existing bridges.
+            const MAX_CONNECTION_FILE_BYTES = 4096;
+
+            function getConnectionInfoData(port, token) {
+              const data = { port, token, pid: Services.appinfo.processID };
+              const profileRoots = [];
+              for (const root of getThunderbirdProfileRoots()) {
+                if (!normalizeAttachmentProfileRoots([root], Services.appinfo.OS === "WINNT").length) continue;
+                profileRoots.push(root);
+                data.profileRoots = profileRoots;
+                // Keep the roots that fit and continue after an oversized entry.
+                if (new TextEncoder().encode(JSON.stringify(data)).length > MAX_CONNECTION_FILE_BYTES) {
+                  profileRoots.pop();
+                }
+              }
+              // Metadata is additive: old bridges ignore it, and new bridges
+              // retain static rules when no usable metadata is available.
+              if (!profileRoots.length) delete data.profileRoots;
+              return data;
+            }
+
             /**
              * Write connection info (port + auth token) to a well-known file
              * so the bridge can discover how to connect.
@@ -3274,7 +3528,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (connFile.exists()) {
                 connFile.remove(false);
               }
-              const data = JSON.stringify({ port, token, pid: Services.appinfo.processID });
+              const data = JSON.stringify(getConnectionInfoData(port, token));
               const ostream = Cc["@mozilla.org/network/file-output-stream;1"]
                 .createInstance(Ci.nsIFileOutputStream);
               // 0x02 = O_WRONLY, 0x08 = O_CREAT, 0x80 = O_EXCL
@@ -3293,6 +3547,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 port,
                 token,
                 expectedPid: Services.appinfo.processID,
+                expectedProfileRoots: getConnectionInfoData(port, token).profileRoots,
                 readConnectionInfo,
                 writeConnectionInfo,
                 onCheckError: (e) => {
@@ -3705,8 +3960,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     // and we never want that to succeed regardless of skipReview.
                     let exportRoots;
                     let canonicalExportRoot;
+                    let profileRoots;
                     const attachmentPolicy = {
                       windows: Services.appinfo?.OS === "WINNT",
+                      // Conservatively cover case-insensitive macOS volumes.
+                      profileCaseInsensitive: ["WINNT", "Darwin"].includes(Services.appinfo?.OS),
+                      profileRoots: () => (profileRoots ||= getThunderbirdProfileRoots()),
                       // Evaluated only for an otherwise-safe export-shaped path.
                       exportRoots: () => {
                         if (!exportRoots) {
@@ -3934,7 +4193,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * Converts attachment descriptors to nsIMsgAttachment objects.
              * Shared by the new-compose path (composeFields.addAttachment),
              * the reply/forward observer path (addAttachmentsToComposeWindow),
-             * and sendMessageDirectly (headless send).
+             * sendThroughCompose (windowless send) and sendMessageDirectly (drafts).
              */
             // BEGIN NATIVE ATTACHMENT CONVERSION
             function descsToMsgAttachments(attachDescs) {
@@ -4178,40 +4437,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               }
             }
 
-            /**
-             * Removes Thunderbird's native signature from a review compose when
-             * the caller explicitly opted out. With the default true value we
-             * leave the native compose behavior untouched, preserving HTML
-             * signatures and embedded images exactly as Thunderbird inserted
-             * them. Native signatures are marked with moz-signature in both
-             * HTML and plaintext editor documents.
-             */
-            function normalizeComposeSignature(composeWin, useSignature) {
-              if (useSignature !== false || !composeWin) return;
-              const browser = typeof composeWin.getBrowser === "function" ? composeWin.getBrowser() : null;
-              const editorDoc = browser?.contentDocument;
-              if (!editorDoc || typeof editorDoc.querySelectorAll !== "function") return;
-
-              let removed = false;
-              for (const node of editorDoc.querySelectorAll(".moz-signature")) {
-                try {
-                  node.remove();
-                  removed = true;
-                } catch {
-                  // A stale editor node should not make the compose request fail.
-                }
-              }
-              if (removed && composeWin.gMsgCompose) {
-                composeWin.gMsgCompose.bodyModified = true;
-              }
-              if (removed && "gContentChanged" in composeWin) {
-                composeWin.gContentChanged = true;
-              }
-            }
-
+            // BEGIN COMPOSE OPEN DISPATCH
             function shouldUseDirectComposeOpen(compType) {
               return compType === Ci.nsIMsgCompType.ForwardInline;
             }
+            // END COMPOSE OPEN DISPATCH
 
             /**
              * Saves an open compose window to the identity's Drafts folder via
@@ -4322,169 +4552,264 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             // END COMPOSE WINDOW DRAFT HELPER
 
-            function openComposeWindowWithCustomizations(msgComposeParams, originalMsgURI, compType, identity, body, isHtml, to, cc, bcc, attachDescs, afterInsert) {
-              return new Promise((resolve) => {
-                const OPEN_TIMEOUT_MS = shouldUseDirectComposeOpen(compType) ? 60000 : 15000;
-                let settled = false;
-                let matchedWindow = null;
-                let pendingStateListener = null;
-                let pendingStateCompose = null;
+            // BEGIN COMPOSE WINDOW OPEN HELPER
+            function createComposeWindowHeader(originalHeader) {
+              // libmime preserves origMsgHdr in the new window's compose params.
+              // A distinct JS implementation supplies a per-opening token without
+              // changing the message URI, identity, or any header data. Keep our
+              // own QI: returning the native header would discard that identity.
+              const header = new Proxy({ QueryInterface: ChromeUtils.generateQI(["nsIMsgDBHdr"]) }, {
+                get(target, property) {
+                  if (property === "QueryInterface") return target.QueryInterface;
+                  if (property === "wrappedJSObject") return header;
+                  const value = originalHeader[property];
+                  return typeof value === "function" ? value.bind(originalHeader) : value;
+                },
+                set(_target, property, value) {
+                  originalHeader[property] = value;
+                  return true;
+                },
+              });
+              return header;
+            }
 
-                const finish = (result) => {
-                  if (settled) return;
-                  settled = true;
-                  try { Services.ww.unregisterNotification(windowObserver); } catch {}
-                  try { timeout.cancel(); } catch {}
-                  // Unregister any dangling state listener so a late
-                  // NotifyComposeBodyReady cannot mutate the compose window
-                  // after we have already resolved (e.g. after a timeout).
-                  if (pendingStateListener && pendingStateCompose) {
-                    try { pendingStateCompose.UnregisterStateListener(pendingStateListener); } catch {}
-                  }
-                  pendingStateListener = null;
-                  pendingStateCompose = null;
-                  resolve(result);
-                };
+            async function openComposeWindowWithCustomizations(msgComposeParams, originalMsgURI, compType, identity, body, isHtml, to, cc, bcc, attachDescs, afterInsert) {
+              const nativeOpen = shouldUseDirectComposeOpen(compType);
+              let releaseOpen = null;
+              let nativeOpenStarted = false;
+              let recovering = false;
+              try {
+                if (nativeOpen) {
+                  const previousOpen = _composeWindowOpenClaims.get(compType);
+                  let resolveOpen;
+                  const pendingOpen = new Promise(resolve => { resolveOpen = resolve; });
+                  _composeWindowOpenClaims.set(compType, pendingOpen);
+                  releaseOpen = () => {
+                    resolveOpen();
+                    if (_composeWindowOpenClaims.get(compType) === pendingOpen) {
+                      _composeWindowOpenClaims.delete(compType);
+                    }
+                    releaseOpen = null;
+                  };
+                  if (previousOpen) await previousOpen;
+                }
+                return await new Promise((resolve) => {
+                  const OPEN_TIMEOUT_MS = nativeOpen ? 60000 : 15000;
+                  const RECOVERY_TIMEOUT_MS = 15000;
+                  const COMPOSE_INIT_EVENT = "compose-window-init";
+                  let settled = false;
+                  let matchedWindow = null;
+                  let pendingStateListener = null;
+                  let pendingStateCompose = null;
+                  let recoveryTimer = null;
+                  const openingHeader = nativeOpen ? createComposeWindowHeader(msgComposeParams.origMsgHdr) : null;
+                  const initListeners = new Map();
 
-                const timeout = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
-                timeout.initWithCallback({
-                  notify() {
-                    finish({ error: "Timed out waiting for compose window" });
-                  }
-                }, OPEN_TIMEOUT_MS, Ci.nsITimer.TYPE_ONE_SHOT);
+                  const ownsNativeWindow = win => {
+                    const header = win?.arguments?.[0]?.origMsgHdr;
+                    return (header?.wrappedJSObject || header) === openingHeader;
+                  };
 
-                const maybeCustomizeWindow = (composeWin) => {
-                  try {
-                    if (!composeWin || composeWin === matchedWindow) return;
-                    if (composeWin.document?.documentElement?.getAttribute("windowtype") !== "msgcompose") return;
-                    if (!composeWin.gMsgCompose) return;
-                    // New messages have no original URI. For replies/forwards,
-                    // keep the strict URI match that prevents one observer from
-                    // claiming another compose window; for a new message the
-                    // compose type is the available discriminator.
-                    if (originalMsgURI != null && composeWin.gMsgCompose.originalMsgURI !== originalMsgURI) return;
-                    if (originalMsgURI == null && compType !== Ci.nsIMsgCompType.New) return;
-                    if (composeWin.gComposeType !== compType) return;
-                    // When two callers reply to the same message concurrently,
-                    // both observers see both compose windows. Skip any window
-                    // that has already been claimed by a prior observer so each
-                    // call binds to exactly one compose window.
-                    if (_claimedComposeWindows.has(composeWin)) return;
-                    _claimedComposeWindows.add(composeWin);
-
-                    matchedWindow = composeWin;
+                  const stopObserving = () => {
                     try { Services.ww.unregisterNotification(windowObserver); } catch {}
+                    for (const [win, listener] of initListeners) {
+                      try { win.removeEventListener(COMPOSE_INIT_EVENT, listener, true); } catch {}
+                    }
+                    initListeners.clear();
+                  };
 
-                    const stateListener = {
-                      QueryInterface: ChromeUtils.generateQI(["nsIMsgComposeStateListener"]),
-                      NotifyComposeFieldsReady() {},
-                      ComposeProcessDone() {},
-                      SaveInFolderDone() {},
-                      NotifyComposeBodyReady() {
-                        // Guard against a late body-ready firing after the
-                        // caller already timed out -- don't mutate the compose
-                        // window once the promise is settled.
-                        if (settled) {
-                          try { composeWin.gMsgCompose.UnregisterStateListener(stateListener); } catch {}
-                          return;
-                        }
+                  const completeOpening = () => {
+                    stopObserving();
+                    try { recoveryTimer?.cancel(); } catch {}
+                    recoveryTimer = null;
+                    recovering = false;
+                    if (releaseOpen) releaseOpen();
+                  };
 
-                        try {
-                          composeWin.gMsgCompose.UnregisterStateListener(stateListener);
-                        } catch {}
-                        pendingStateListener = null;
-                        pendingStateCompose = null;
+                  const finish = (result) => {
+                    if (settled) return;
+                    settled = true;
+                    try { timeout.cancel(); } catch {}
+                    // Unregister any dangling state listener so a late
+                    // NotifyComposeBodyReady cannot mutate the compose window
+                    // after we have already resolved (e.g. after a timeout).
+                    if (pendingStateListener && pendingStateCompose) {
+                      try { pendingStateCompose.UnregisterStateListener(pendingStateListener); } catch {}
+                    }
+                    pendingStateListener = null;
+                    pendingStateCompose = null;
+                    if (nativeOpenStarted && !matchedWindow) {
+                      // The opener may still produce a window. Drain its init or
+                      // close notification before opening the next review, but
+                      // never block the queue indefinitely. Its unique header
+                      // keeps it ineligible even after this recovery period.
+                      recovering = true;
+                      try {
+                        recoveryTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+                        recoveryTimer.initWithCallback({ notify: completeOpening }, RECOVERY_TIMEOUT_MS, Ci.nsITimer.TYPE_ONE_SHOT);
+                      } catch {
+                        completeOpening();
+                      }
+                    } else {
+                      completeOpening();
+                    }
+                    resolve(result);
+                  };
 
-                        try {
-                          applyComposeRecipientOverrides(composeWin, identity, to, cc, bcc);
-                          insertReplyBodyIntoComposeWindow(composeWin, body, isHtml);
-                          addAttachmentsToComposeWindow(composeWin, attachDescs);
-                          if (typeof afterInsert === "function") {
-                            // The follow-up step owns its own timeout; stop the
-                            // open timeout so it cannot fire mid-step.
-                            try { timeout.cancel(); } catch {}
-                            Promise.resolve(afterInsert(composeWin))
-                              .then(finish)
-                              .catch((e) => finish({ error: e.toString() }));
-                          } else {
-                            finish({ success: true });
+                  const timeout = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+                  timeout.initWithCallback({
+                    notify() {
+                      finish({ error: "Timed out waiting for compose window" });
+                    }
+                  }, OPEN_TIMEOUT_MS, Ci.nsITimer.TYPE_ONE_SHOT);
+
+                  const maybeCustomizeWindow = (composeWin) => {
+                    try {
+                      if ((settled && !recovering) || matchedWindow || !composeWin) return;
+                      if (composeWin.document?.documentElement?.getAttribute("windowtype") !== "msgcompose") return;
+                      if (!composeWin.gMsgCompose) return;
+                      if (composeWin.gMsgCompose.originalMsgURI !== originalMsgURI) return;
+                      if (composeWin.gComposeType !== compType) return;
+                      // Replies retain our exact fields object. URI and type alone
+                      // cannot distinguish concurrent replies to the same message.
+                      // Native forwards preserve our per-opening header wrapper.
+                      if (!nativeOpen && composeWin.gMsgCompose.compFields !== msgComposeParams.composeFields) return;
+                      if (nativeOpen && !ownsNativeWindow(composeWin)) return;
+                      // When two callers reply to the same message concurrently,
+                      // both observers see both compose windows. Skip any window
+                      // that has already been claimed by a prior observer so each
+                      // call binds to exactly one compose window.
+                      if (_claimedComposeWindows.has(composeWin)) return;
+                      _claimedComposeWindows.add(composeWin);
+
+                      matchedWindow = composeWin;
+                      // Ownership is now fixed; the next native forward may open
+                      // while this window is still waiting for its body/editor.
+                      completeOpening();
+                      // A late abandoned window is left untouched for the user.
+                      // It is claimed permanently, but receives no customization.
+                      if (settled) return;
+
+                      const stateListener = {
+                        QueryInterface: ChromeUtils.generateQI(["nsIMsgComposeStateListener"]),
+                        NotifyComposeFieldsReady() {},
+                        ComposeProcessDone() {},
+                        SaveInFolderDone() {},
+                        NotifyComposeBodyReady() {
+                          // Guard against a late body-ready firing after the
+                          // caller already timed out -- don't mutate the compose
+                          // window once the promise is settled.
+                          if (settled) {
+                            try { composeWin.gMsgCompose.UnregisterStateListener(stateListener); } catch {}
+                            return;
                           }
-                        } catch (e) {
-                          finish({ error: e.toString() });
-                        }
-                      },
-                    };
 
-                    pendingStateListener = stateListener;
-                    pendingStateCompose = composeWin.gMsgCompose;
-                    composeWin.gMsgCompose.RegisterStateListener(stateListener);
+                          try {
+                            composeWin.gMsgCompose.UnregisterStateListener(stateListener);
+                          } catch {}
+                          pendingStateListener = null;
+                          pendingStateCompose = null;
+
+                          try {
+                            applyComposeRecipientOverrides(composeWin, identity, to, cc, bcc);
+                            insertReplyBodyIntoComposeWindow(composeWin, body, isHtml);
+                            addAttachmentsToComposeWindow(composeWin, attachDescs);
+                            if (typeof afterInsert === "function") {
+                              // The follow-up step owns its own timeout; stop the
+                              // open timeout so it cannot fire mid-step.
+                              try { timeout.cancel(); } catch {}
+                              Promise.resolve(afterInsert(composeWin))
+                                .then(finish)
+                                .catch((e) => finish({ error: e.toString() }));
+                            } else {
+                              finish({ success: true });
+                            }
+                          } catch (e) {
+                            finish({ error: e.toString() });
+                          }
+                        },
+                      };
+
+                      pendingStateListener = stateListener;
+                      pendingStateCompose = composeWin.gMsgCompose;
+                      composeWin.gMsgCompose.RegisterStateListener(stateListener);
+                    } catch (e) {
+                      finish({ error: e.toString() });
+                    }
+                  };
+
+                  const windowObserver = {
+                    observe(subject, topic) {
+                      if ((settled && !recovering) || matchedWindow) return;
+                      const composeWin = subject;
+                      if (nativeOpen && topic === "domwindowclosed") {
+                        try {
+                          if (ownsNativeWindow(composeWin)) {
+                            _claimedComposeWindows.add(composeWin);
+                            matchedWindow = composeWin;
+                            completeOpening();
+                            finish({ error: "Compose window closed before initialization" });
+                          }
+                        } catch {}
+                        return;
+                      }
+                      if (topic !== "domwindowopened") return;
+                      if (!composeWin || typeof composeWin.addEventListener !== "function") return;
+
+                      // Thunderbird dispatches a non-bubbling compose-window-init event
+                      // from MsgComposeCommands.js after gMsgCompose is initialized and
+                      // the built-in state listener is registered, but before editor
+                      // creation begins. Capturing it on the window lets us register our
+                      // own ComposeBodyReady listener for the specific reply window
+                      // without relying on getMostRecentWindow("msgcompose").
+                      const onInit = () => {
+                        initListeners.delete(composeWin);
+                        maybeCustomizeWindow(composeWin);
+                      };
+                      initListeners.set(composeWin, onInit);
+                      composeWin.addEventListener(COMPOSE_INIT_EVENT, onInit, { once: true, capture: true });
+                    },
+                  };
+
+                  try {
+                    Services.ww.registerNotification(windowObserver);
+                    const msgComposeService = MailServices.compose || Cc["@mozilla.org/messengercompose;1"]
+                      .getService(Ci.nsIMsgComposeService);
+                    if (nativeOpen) {
+                      // Native inline-forward body/attachment population only runs through OpenComposeWindow.
+                      nativeOpenStarted = true;
+                      msgComposeService.OpenComposeWindow(
+                        null,
+                        openingHeader,
+                        originalMsgURI,
+                        compType,
+                        msgComposeParams.format,
+                        identity,
+                        identity?.email || "",
+                        null
+                      );
+                    } else {
+                      msgComposeService.OpenComposeWindowWithParams(null, msgComposeParams);
+                    }
                   } catch (e) {
                     finish({ error: e.toString() });
                   }
-                };
-
-                const windowObserver = {
-                  observe(subject, topic) {
-                    if (topic !== "domwindowopened") return;
-                    const composeWin = subject;
-                    if (!composeWin || typeof composeWin.addEventListener !== "function") return;
-
-                    // Thunderbird dispatches a non-bubbling compose-window-init event
-                    // from MsgComposeCommands.js after gMsgCompose is initialized and
-                    // the built-in state listener is registered, but before editor
-                    // creation begins. Capturing it on the window lets us register our
-                    // own ComposeBodyReady listener for the specific reply window
-                    // without relying on getMostRecentWindow("msgcompose").
-                    composeWin.addEventListener("compose-window-init", () => {
-                      maybeCustomizeWindow(composeWin);
-                    }, { once: true, capture: true });
-                  },
-                };
-
-                try {
-                  Services.ww.registerNotification(windowObserver);
-                  const msgComposeService = MailServices.compose || Cc["@mozilla.org/messengercompose;1"]
-                    .getService(Ci.nsIMsgComposeService);
-                  if (shouldUseDirectComposeOpen(compType)) {
-                    // Native inline-forward body/attachment population only runs through OpenComposeWindow.
-                    msgComposeService.OpenComposeWindow(
-                      null,
-                      msgComposeParams.origMsgHdr,
-                      originalMsgURI,
-                      compType,
-                      msgComposeParams.format,
-                      identity,
-                      identity?.email || "",
-                      null
-                    );
-                  } else {
-                    msgComposeService.OpenComposeWindowWithParams(null, msgComposeParams);
-                  }
-                } catch (e) {
-                  finish({ error: e.toString() });
-                }
-              });
+                });
+              } finally {
+                // Abandoned native openings release their queue slot when the
+                // late window resolves or the bounded recovery timer expires.
+                if (releaseOpen && !recovering) releaseOpen();
+              }
             }
-
-            function markMessageDispositionState(msgHdr, dispositionState) {
-              try {
-                const folder = msgHdr?.folder;
-                if (!folder || dispositionState == null) return false;
-                if (typeof folder.addMessageDispositionState === "function") {
-                  folder.addMessageDispositionState(msgHdr, dispositionState);
-                  return true;
-                }
-                if (typeof folder.AddMessageDispositionState === "function") {
-                  folder.AddMessageDispositionState(msgHdr, dispositionState);
-                  return true;
-                }
-              } catch {}
-              return false;
-            }
+            // END COMPOSE WINDOW OPEN HELPER
 
             /**
-             * Sends a message directly via nsIMsgSend without opening a compose window.
-             * Used by composeMail, replyToMessage, forwardMessage when skipReview=true.
+             * Saves a message directly via nsIMsgSend without opening a compose window.
+             * Used by saveDraft. Sending goes through sendThroughCompose instead.
+             *
+             * Drafts stay on nsIMsgSend because replacing a draft needs msgToReplace,
+             * which nsMsgCompose::SendMsgToServer always passes as null (the compose
+             * window deletes the old draft itself after saving).
              *
              * Handles two createAndSendMessage signatures:
              * - TB 102-127 (C++): 18 args, includes aAttachments + aPreloadedAttachments
@@ -4671,6 +4996,147 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             // END DIRECT SEND HELPER
 
+            /**
+             * Sends a message without opening a compose window, through the same
+             * windowless nsIMsgCompose lifecycle the compose window uses. Used by
+             * sendMail, replyToMessage and forwardMessage when skipReview=true.
+             *
+             * Going through nsIMsgCompose rather than a bare nsIMsgSend matters for
+             * accounts whose provider replaces the sender: nsMsgCompose::SendMsgToServer
+             * notifies "mail-set-sender" before it creates the default nsIMsgSend, and
+             * Exchange providers such as Owl supply their own sender there. A bare
+             * nsIMsgSend skips that, so mail from such an identity went out through
+             * the default SMTP server of another account. nsIMsgCompose also builds
+             * From with MakeMimeAddress, applies the identity's Organization, Reply-To
+             * and auto Cc/Bcc, and marks the original replied/forwarded on success
+             * (ProcessReplyFlags).
+             *
+             * sendMsg dropped its nsIMsgWindow argument after TB 140. Passing null for
+             * both trailing arguments fits the old five-argument and the new
+             * four-argument signature.
+             *
+             * Based on #229 by Kieran Hannigan.
+             */
+            // BEGIN COMPOSE SEND HELPER
+            function sendThroughCompose(msgComposeParams, attachDescs, useHtml) {
+              const identity = msgComposeParams.identity;
+              if (!identity) {
+                return Promise.resolve({ error: "No identity available for direct send" });
+              }
+
+              const SEND_TIMEOUT_MS = 120000; // 2 min safety timeout
+
+              return new Promise((resolve) => {
+                let msgCompose = null;
+                let sendListener = null;
+                let stateListener = null;
+                let settled = false;
+                let timer = null;
+                const settle = (result) => {
+                  if (settled) return;
+                  settled = true;
+                  try { timer?.cancel(); } catch {}
+                  if (msgCompose && stateListener) {
+                    try { msgCompose.UnregisterStateListener(stateListener); } catch {}
+                  }
+                  if (msgCompose && sendListener) {
+                    try { msgCompose.removeMsgSendListener(sendListener); } catch {}
+                  }
+                  // nsIMsgCompose retains send listeners strongly and is not
+                  // cycle-collected. Break both registrations and the closure's
+                  // ownership, including when a late callback is still queued.
+                  stateListener = null;
+                  sendListener = null;
+                  msgCompose = null;
+                  timer = null;
+                  resolve(result);
+                };
+
+                try {
+                  // Before Thunderbird 153, this armed timer's closure (through
+                  // settle) is the only strong owner of msgCompose after delivery
+                  // starts. Keep it alive until the send outcome settles.
+                  timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+                  timer.initWithCallback({
+                    notify() {
+                      settle({ error: "Send timed out after 120s. The outcome is unknown; check Sent and the Outbox before retrying." });
+                    }
+                  }, SEND_TIMEOUT_MS, Ci.nsITimer.TYPE_ONE_SHOT);
+
+                  for (const att of descsToMsgAttachments(attachDescs)) {
+                    msgComposeParams.composeFields.addAttachment(att);
+                  }
+
+                  const accountKey = MailServices.accounts.accounts.find(account =>
+                    account.identities.some(id => id.key === identity.key)
+                  )?.key;
+                  if (typeof accountKey !== "string" || !accountKey.trim()) {
+                    throw new Error("Cannot send: the identity's owning account key could not be resolved");
+                  }
+
+                  // Initialize accepts explicit formats even for ForwardInline.
+                  // Use the same decision that shaped the body, rather than
+                  // re-reading identity defaults when choosing the MIME type.
+                  msgComposeParams.format = useHtml ? Ci.nsIMsgCompFormat.HTML : Ci.nsIMsgCompFormat.PlainText;
+                  msgCompose = Cc["@mozilla.org/messengercompose/compose;1"]
+                    .createInstance(Ci.nsIMsgCompose);
+                  msgCompose.initialize(msgComposeParams, null, null);
+
+                  // A send is done once the message is delivered. The Sent copy
+                  // runs afterwards and can stall on a recovery prompt or fail, and
+                  // reporting that as a failed send would invite a retry that
+                  // delivers the message twice.
+                  sendListener = {
+                    QueryInterface: ChromeUtils.generateQI(["nsIMsgSendListener"]),
+                    onStartSending() {},
+                    onSendProgress() {},
+                    onStatus() {},
+                    onGetDraftFolderURI() {},
+                    onStopSending(msgID, status) {
+                      if (Components.isSuccessCode(status)) {
+                        settle({ success: true, message: "Message sent" });
+                      } else {
+                        settle({ error: `Send failed (status: 0x${(status >>> 0).toString(16)})` });
+                      }
+                    },
+                    onSendNotPerformed() {
+                      settle({ error: "Send was not performed" });
+                    },
+                    onTransportSecurityError(msgID, status, secInfo, location) {
+                      settle({ error: `Transport security error${location ? ": " + location : ""}` });
+                    },
+                  };
+                  msgCompose.addMsgSendListener(sendListener);
+
+                  // ComposeProcessDone is the final notification for every outcome.
+                  // It reports failures the send listener did not see; a success
+                  // here only follows delivery.
+                  stateListener = {
+                    QueryInterface: ChromeUtils.generateQI(["nsIMsgComposeStateListener"]),
+                    NotifyComposeFieldsReady() {},
+                    NotifyComposeBodyReady() {},
+                    SaveInFolderDone() {},
+                    ComposeProcessDone(result) {
+                      if (Components.isSuccessCode(result)) {
+                        settle({ success: true, message: "Message sent" });
+                      } else {
+                        settle({ error: `Send failed (status: 0x${(result >>> 0).toString(16)})` });
+                      }
+                    },
+                  };
+                  msgCompose.RegisterStateListener(stateListener);
+
+                  const sendPromise = msgCompose.sendMsg(Ci.nsIMsgCompDeliverMode.Now, identity, accountKey, null, null);
+                  if (sendPromise && typeof sendPromise.then === "function") {
+                    sendPromise.catch(e => settle({ error: e.toString() }));
+                  }
+                } catch (e) {
+                  settle({ error: e.toString() });
+                }
+              });
+            }
+            // END COMPOSE SEND HELPER
+
             function escapeHtml(s) {
               return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
             }
@@ -4680,18 +5146,19 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             const HTML_TRUNCATION_NOTE = "[Message body truncated at 2 MiB]";
 
-            function truncateHtmlForParsing(html) {
+            function truncateHtmlForParsing(html, maxBytes = MAX_HTML_PARSE_BYTES) {
               // Cap UTF-8 input without allocating encoded copies or splitting
-              // a UTF-16 surrogate pair. Only Gecko interprets the markup.
+              // a UTF-16 surrogate pair. The optional budget also measures direct
+              // send bodies; only Gecko interprets the markup.
               let bytes = 0;
               let end = 0;
               for (const char of html) {
                 const cp = char.codePointAt(0);
                 bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
-                if (bytes > MAX_HTML_PARSE_BYTES) return { html: html.slice(0, end), truncated: true };
+                if (bytes > maxBytes) return { html: html.slice(0, end), truncated: true, bytes };
                 end += char.length;
               }
-              return { html, truncated: false };
+              return { html, truncated: false, bytes };
             }
 
             function escapeMarkdownText(text) {
@@ -5040,11 +5507,24 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (identity.attachSignature) {
                   const file = identity.signature;
                   if (file && file.exists() && file.isFile()) {
+                    let contentType = "";
+                    try {
+                      contentType = Cc["@mozilla.org/mime;1"].getService(Ci.nsIMIMEService).getTypeFromFile(file);
+                    } catch { /* Unknown types fall back to the filename. */ }
+                    const isImage = contentType
+                      ? contentType.startsWith("image/")
+                      : /\.(?:avif|bmp|gif|ico|jpe?g|png|svg|tiff?|webp)$/i.test(file.leafName);
+                    if (isImage) {
+                      console.warn("thunderbird-mcp: image signature files are omitted from direct sends and saved drafts");
+                      return null;
+                    }
                     const content = readSignatureFileText(file);
                     if (content && content.trim()) {
-                      return { content, isHtmlSig: /\.html?$/i.test(file.leafName) };
+                      return { content, isHtmlSig: contentType ? contentType === "text/html" : /\.html?$/i.test(file.leafName) };
                     }
                   }
+                  // Thunderbird ignores inline signature text when a file is selected.
+                  return null;
                 }
                 const inline = identity.htmlSigText;
                 if (inline && inline.trim()) {
@@ -5151,9 +5631,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              *
              * Thunderbird inserts signatures from its compose window only
              * (gMsgCompose reads htmlSigText/sig_file and honours sig_bottom).
-             * The createAndSendMessage path behind saveDraft and skipReview
-             * sends never opens that window, so without this the message ships
-             * with no signature at all. New messages carry no quote, so
+             * Neither saveDraft's nsIMsgSend nor skipReview's windowless
+             * nsIMsgCompose has an editor to insert a signature, so new mail
+             * and drafts append it here. New messages carry no quote, so
              * sig_bottom does not apply: the signature always goes last.
              *
              * Returns "" when the identity has no signature.
@@ -5163,19 +5643,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (!sig) return "";
 
               const asText = sig.isHtmlSig ? htmlSignatureToPlainText(sig.content) : sig.content;
-              // Thunderbird prepends the "-- " separator unless the signature
-              // already opens with one (mail.compose.dont_add_signature_separator).
-              const hasSeparator = /^\s*--\s*$/m.test(asText.split("\n")[0] || "");
+              // Honor the identity's suppress_signature_separator preference.
+              // Check every rendered-text line with our existing whitespace
+              // leniency; Thunderbird checks raw source for HTML signatures.
+              const omitSeparator = identity.suppressSigSep === true || /^\s*--\s*$/m.test(asText);
 
               if (useHtml) {
                 const sigHtml = sig.isHtmlSig
                   ? formatBodyHtml(unwrapHtmlDocument(sig.content), true)
                   : formatBodyHtml(sig.content, false);
-                const separator = hasSeparator ? "" : "-- <br>";
+                const separator = omitSeparator ? "" : "-- <br>";
                 return `<br><div class="moz-signature">${separator}${sigHtml}</div>`;
               }
 
-              const separator = hasSeparator ? "" : "-- \n";
+              const separator = omitSeparator ? "" : "-- \n";
               return `\n\n${separator}${asText}`;
             }
 
@@ -5207,7 +5688,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * mode, and returns the matching msgComposeParams.format value.
              *
              * The caller's explicit isHtml wins (true/false). When isHtml is
-             * omitted, the identity's compose-format preference is consulted.
+             * omitted or null, the identity's compose-format preference is consulted.
              *
              * ForwardInline is a special case: Thunderbird's compose service
              * only passes format through when it's Default or OppositeOfDefault
@@ -5217,6 +5698,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              *
              * Identity must be resolved (setComposeIdentity) before calling this.
              */
+            // BEGIN COMPOSE FORMAT HELPER
             function resolveComposeFormat(identity, isHtml, compType) {
               const identityUsesHtml = identity?.composeHtml !== false;
               const useHtml = isHtml === true || (isHtml !== false && identityUsesHtml);
@@ -5224,7 +5706,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                              || compType === Ci.nsIMsgCompType.ForwardAsAttachment;
 
               let format;
-              if (isHtml === undefined) {
+              if (isHtml === undefined || isHtml === null) {
                 format = Ci.nsIMsgCompFormat.Default;
               } else if (isForward) {
                 const explicitMatchesPref = (isHtml === true) === identityUsesHtml;
@@ -5236,6 +5718,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               }
               return { useHtml, format };
             }
+            // END COMPOSE FORMAT HELPER
 
             /**
              * Sets compose identity from `from` param or falls back to default.
@@ -5243,6 +5726,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * provided but not found / restricted.  Fallback to default only
              * applies when `from` is omitted.
              */
+            // BEGIN COMPOSE IDENTITY HELPER
             function setComposeIdentity(msgComposeParams, from, fallbackServer) {
               if (from) {
                 // Explicit `from` -- must resolve or fail, never silently substitute
@@ -5288,6 +5772,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               }
               return "";
             }
+            // END COMPOSE IDENTITY HELPER
 
 	            /**
 	             * Opens a folder and its message database.
@@ -7345,12 +7830,200 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return headers[name]?.[0] || "";
             }
 
-            function getRawMimeFilename(contentDisposition, contentType) {
-              return contentDisposition.params["filename*"] ||
-                contentDisposition.params.filename ||
-                contentType.params["name*"] ||
-                contentType.params.name ||
-                "";
+            // Decodes bytes with a declared charset, or returns null when the
+            // charset is unknown or the bytes are not valid in it.
+            function decodeRawMimeNameBytes(bytes, charset) {
+              try {
+                return new TextDecoder(charset, { fatal: true }).decode(new Uint8Array(bytes));
+              } catch {
+                return null;
+              }
+            }
+
+            // RFC 2231 %xx decoding that rejects anything it cannot read exactly.
+            function decodeRawMimeStrictPercent(value, bytes) {
+              for (let i = 0; i < value.length; i++) {
+                const code = value.charCodeAt(i);
+                if (value[i] === "%") {
+                  const hex = value.slice(i + 1, i + 3);
+                  if (!/^[0-9A-Fa-f]{2}$/.test(hex)) return false;
+                  bytes.push(parseInt(hex, 16));
+                  i += 2;
+                } else if (code > 0x7e || code < 0x21) {
+                  return false;
+                } else {
+                  bytes.push(code);
+                }
+              }
+              return true;
+            }
+
+            // RFC 2047 encoded words. Returns null when an encoded word, or
+            // something that looks like one, cannot be decoded with certainty.
+            function decodeRawMimeEncodedWords(value) {
+              if (!value.includes("=?")) return value;
+              const wordRe = /=\?([^?\s]+)\?([BbQq])\?([^?\s]*)\?=/g;
+              let failed = false;
+              const decoded = value
+                .replace(/(\?=)\s+(?==\?[^?\s]+\?[BbQq]\?)/g, "$1")
+                .replace(wordRe, (_match, charsetSpec, encoding, text) => {
+                  const charset = charsetSpec.split("*")[0];
+                  let bytes = [];
+                  if (encoding.toUpperCase() === "B") {
+                    const padded = text + "=".repeat((4 - (text.length % 4)) % 4);
+                    if (text.length % 4 === 1 || !isValidBase64(padded)) {
+                      failed = true;
+                      return "";
+                    }
+                    bytes = Array.from(decodeRawMimeBase64ToBytes(padded, true));
+                  } else {
+                    for (let i = 0; i < text.length; i++) {
+                      if (text[i] === "_") {
+                        bytes.push(0x20);
+                      } else if (text[i] === "=") {
+                        const hex = text.slice(i + 1, i + 3);
+                        if (!/^[0-9A-Fa-f]{2}$/.test(hex)) {
+                          failed = true;
+                          return "";
+                        }
+                        bytes.push(parseInt(hex, 16));
+                        i += 2;
+                      } else {
+                        bytes.push(text.charCodeAt(i) & 0xFF);
+                      }
+                    }
+                  }
+                  const result = decodeRawMimeNameBytes(bytes, charset);
+                  if (result === null) failed = true;
+                  return result ?? "";
+                });
+              return failed || decoded.includes("=?") ? null : decoded;
+            }
+
+            // Name values of one parameter (RFC 2231 continuation or extended
+            // form, then the plain form) from a single header value.
+            function collectRawMimeParameterNames(headerValue, base, out) {
+              const segments = new Map();
+              let single = null;
+              let plain = null;
+              let invalid = false;
+              const keyRe = new RegExp(`^${base}(?:\\*(\\d+))?(\\*)?$`);
+              for (const piece of splitRawMimeHeaderParameters(String(headerValue || "")).slice(1)) {
+                const eqIdx = piece.indexOf("=");
+                if (eqIdx < 0) continue;
+                const match = keyRe.exec(piece.slice(0, eqIdx).trim().toLowerCase());
+                if (!match) continue;
+                const value = piece.slice(eqIdx + 1).trim();
+                if (match[1] !== undefined) {
+                  // Continuation segment: base*N or base*N*.
+                  const index = Number(match[1]);
+                  if (segments.has(index) || /^0\d/.test(match[1])) invalid = true;
+                  segments.set(index, { value, extended: !!match[2] });
+                } else if (match[2]) {
+                  if (single !== null) invalid = true;
+                  single = { value, extended: true }; // base* without an index
+                } else {
+                  if (plain !== null) invalid = true;
+                  plain = value;
+                }
+              }
+              if (single !== null) {
+                if (segments.size) invalid = true;
+                segments.set(0, single);
+              }
+              if (invalid) {
+                out.undecodable = true;
+                return;
+              }
+              if (segments.size) {
+                const bytes = [];
+                let charset = null;
+                for (let i = 0; i < segments.size; i++) {
+                  const segment = segments.get(i);
+                  if (!segment) {
+                    out.undecodable = true;
+                    return;
+                  }
+                  let value = segment.value;
+                  if (segment.extended) {
+                    if (i === 0) {
+                      const match = /^([^']*)'[^']*'(.*)$/.exec(value);
+                      if (!match) {
+                        out.undecodable = true;
+                        return;
+                      }
+                      charset = match[1] || "us-ascii";
+                      value = match[2];
+                    } else if (charset === null) {
+                      out.undecodable = true;
+                      return;
+                    }
+                    if (!decodeRawMimeStrictPercent(value, bytes)) {
+                      out.undecodable = true;
+                      return;
+                    }
+                  } else {
+                    for (const ch of unquoteRawMimeParameter(value)) bytes.push(ch.charCodeAt(0) & 0xFF);
+                  }
+                }
+                const name = decodeRawMimeNameBytes(bytes, charset || "utf-8");
+                if (name === null) out.undecodable = true;
+                else out.names.push(name);
+              }
+              if (plain !== null) out.names.push(unquoteRawMimeParameter(plain));
+            }
+
+            // Name header syntax that Mozilla's parameter parser reads differently
+            // from ours: backslashes (dropped before any character), NUL, text
+            // after a closing quote, an unterminated quote, and for
+            // parameterized headers a comma or '=' before the first ';'.
+            function isAmbiguousRawMimeNameHeader(value, parameterized) {
+              if (/[\\\0]/.test(value)) return true;
+              const pieces = splitRawMimeHeaderParameters(value);
+              if (parameterized && /[,=]/.test(pieces[0])) return true;
+              const values = parameterized
+                ? pieces.slice(1).map(piece => piece.slice(piece.indexOf("=") + 1))
+                : [value];
+              return values.some(raw => {
+                const trimmed = raw.trim();
+                if (!trimmed.startsWith("\"")) return false;
+                const close = trimmed.indexOf("\"", 1);
+                return close < 0 || trimmed.slice(close + 1).trim() !== "";
+              });
+            }
+
+            // Every name a part carries, in libmime's MimeHeaders_get_name order:
+            // Content-Disposition filename, Content-Type name, Content-Name,
+            // X-Sun-Data-Name, each RFC 2047-decoded. undecodable is true when a
+            // name is present but cannot be decoded with certainty.
+            function getRawMimeNames(headers) {
+              const out = { names: [], undecodable: false };
+              const single = (name, parameterized = false) => {
+                const values = headers[name] || [];
+                if (values.length > 1 ||
+                    (values.length && isAmbiguousRawMimeNameHeader(values[0], parameterized))) {
+                  out.undecodable = true;
+                }
+                return values[0];
+              };
+              const disposition = single("content-disposition", true);
+              if (disposition !== undefined) collectRawMimeParameterNames(disposition, "filename", out);
+              const contentType = single("content-type", true);
+              if (contentType !== undefined) collectRawMimeParameterNames(contentType, "name", out);
+              for (const header of ["content-name", "x-sun-data-name"]) {
+                const value = single(header);
+                if (value !== undefined && value !== "") out.names.push(unquoteRawMimeParameter(value));
+              }
+              out.names = out.names.map(name => {
+                const decoded = decodeRawMimeEncodedWords(name);
+                if (decoded === null) out.undecodable = true;
+                return decoded;
+              }).filter(name => name);
+              return out;
+            }
+
+            function getRawMimeFilename(headers) {
+              return getRawMimeNames(headers).names[0] || "";
             }
 
             function normalizeRawMimeContentId(value) {
@@ -7463,18 +8136,39 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               return parts;
             }
 
+            // libmime renders all of these with its message class, so their
+            // content is a whole embedded message.
+            const RAW_MIME_EMBEDDED_MESSAGE_TYPES = new Set(["message/rfc822", "message/news", "message/global"]);
+
+            // RFC 2046 / mimemdig.cpp: digest children default to message/rfc822.
+            function getRawMimeDefaultChildType(parentType) {
+              return parentType === "multipart/digest" ? "message/rfc822" : "text/plain";
+            }
+
+            function isRawMimeEmbeddedMessage(entity) {
+              return RAW_MIME_EMBEDDED_MESSAGE_TYPES.has(entity.contentType.value);
+            }
+
+            // libmime picks the class of an untyped or generic part from its file
+            // name, which can make it an embedded message or opaque S/MIME data.
+            const RAW_MIME_NAME_TYPED_CONTENT_TYPES = new Set(["", "application/octet-stream", "application/x-unknown-content-type"]);
+            const RAW_MIME_PROTECTED_NAME_RE = /\.(?:eml|mail|art|nws|mht|mhtml|msg|p7m|p7c|p7z|pgp|gpg|asc)\s*$/i;
+            // A message part is already rendered as a message, so only names of
+            // encrypted or signed data matter on it (fwd.eml is the normal case).
+            const RAW_MIME_PROTECTED_DATA_NAME_RE = /\.(?:p7m|p7c|p7z|pgp|gpg|asc)\s*$/i;
+
             function parseRawMimeEntity(rawBytes, options = {}) {
               const maxDepth = Number.isInteger(options.maxDepth) && options.maxDepth >= 0
                 ? options.maxDepth
                 : 32;
               const raw = rawMimeToByteString(rawBytes);
 
-              function parseEntity(partRaw, depth, partName) {
+              function parseEntity(partRaw, depth, partName, defaultType = "text/plain") {
                 const split = findRawMimeHeaderBodySplit(partRaw);
                 if (!split) return null;
                 const headers = parseRawMimeHeaders(split.header);
                 const contentType = parseRawMimeHeaderValue(
-                  getRawMimeHeader(headers, "content-type") || "text/plain"
+                  getRawMimeHeader(headers, "content-type") || defaultType
                 );
                 const contentDisposition = parseRawMimeHeaderValue(
                   getRawMimeHeader(headers, "content-disposition") || ""
@@ -7500,7 +8194,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     contentType.params.boundary || ""
                   );
                   for (let index = 0; index < children.length; index++) {
-                    const child = parseEntity(children[index], depth + 1, `${partName}.${index + 1}`);
+                    const child = parseEntity(
+                      children[index],
+                      depth + 1,
+                      `${partName}.${index + 1}`,
+                      getRawMimeDefaultChildType(contentType.value)
+                    );
                     if (child) entity.parts.push(child);
                   }
                 }
@@ -7562,7 +8261,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               function findBody(entity, isRoot = false) {
                 const contentType = entity.contentType.value || "text/plain";
                 // Attached messages are intentionally out of scope for this fallback.
-                if (contentType === "message/rfc822") return null;
+                if (isRawMimeEmbeddedMessage(entity)) return null;
                 if (!isRoot && entity.contentDisposition.value === "attachment") return null;
 
                 if (contentType.startsWith("multipart/")) {
@@ -7637,16 +8336,20 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             const MESSAGE_STREAM_READ_CHUNK_BYTES = 64 * 1024;
+            // Ceiling for synchronous raw-MIME work on a whole stored message.
+            const RAW_MESSAGE_MAX_BYTES = 50 * 1024 * 1024;
+            const MESSAGE_STREAM_DEADLINE_ERROR = "message read deadline exceeded";
 
             // Reads a message stream fully, looping on stream.available() to handle
             // mbox-stored messages where msgHdr.offlineMessageSize/messageSize can
             // underreport (observed at ~56% of true size for locally-injected mbox
             // entries). Returns the raw Latin-1 bytestring or throws. Caller must
             // close the stream.
-            function readMessageStreamFully(stream, maxBytes) {
+            function readMessageStreamFully(stream, maxBytes, deadline) {
               let raw = "";
               const hasByteLimit = typeof maxBytes === "number" && Number.isFinite(maxBytes);
               while (true) {
+                if (deadline !== undefined && Date.now() >= deadline) throw new Error(MESSAGE_STREAM_DEADLINE_ERROR);
                 let available;
                 try {
                   available = stream.available();
@@ -7673,11 +8376,64 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   throw error;
                 }
               }
+              if (deadline !== undefined && Date.now() >= deadline) throw new Error(MESSAGE_STREAM_DEADLINE_ERROR);
               return raw;
+            }
+
+            // Reads the stored message within RAW_MESSAGE_MAX_BYTES. Throws on
+            // read failure or overflow.
+            function readBoundedRawMessage(msgHdr, deadline) {
+              let stream = null;
+              try {
+                stream = msgHdr.folder.getMsgInputStream(msgHdr, {});
+                return readMessageStreamFully(stream, RAW_MESSAGE_MAX_BYTES, deadline);
+              } finally {
+                if (stream) try { stream.close(); } catch { /* ignore */ }
+              }
+            }
+
+            // True when a direct forward built from the raw message would drop
+            // content: an attached message, or any leaf other than the first body
+            // candidate that has an attachment disposition, a filename, or a
+            // Content-ID. Detached signatures do not count. Unparseable input
+            // counts, so the caller refuses instead of guessing.
+            function rawMessageHasForwardableParts(rawBytes) {
+              const root = parseRawMimeEntity(rawBytes, { maxDepth: 33 });
+              if (!root) return true;
+              const leaves = [];
+              let incomplete = false;
+              (function walk(entity) {
+                const ct = entity.contentType.value || "text/plain";
+                if (ct.startsWith("multipart/")) {
+                  if (entity.depthLimitReached) incomplete = true;
+                  const children = ct === "multipart/signed" ? entity.parts.slice(0, 1) : entity.parts;
+                  for (const child of children) walk(child);
+                  return;
+                }
+                leaves.push(entity);
+              })(root);
+              if (incomplete) return true;
+              return leaves.some((leaf, index) => {
+                if (isRawMimeEmbeddedMessage(leaf)) return true;
+                const names = getRawMimeNames(leaf.headers);
+                const hasAttachmentMarker = leaf.contentDisposition.value === "attachment" ||
+                  names.undecodable || names.names.length > 0;
+                if (index === 0) return hasAttachmentMarker;
+                return hasAttachmentMarker || !!normalizeRawMimeContentId(getRawMimeHeader(leaf.headers, "content-id"));
+              });
             }
 
             function parseAttachmentPartsFromRawMime(rawBytes, options = {}) {
               const includeInlineImages = options.includeInlineImages === true;
+              // RFC 1847: the second part of multipart/signed is the detached
+              // signature, which libmime never exposes as a user attachment.
+              const skipDetachedSignatures = options.skipDetachedSignatures === true;
+              // Lists attached messages as whole entries, as Gloda's
+              // allUserAttachments does, without descending into them.
+              const includeAttachedMessages = options.includeAttachedMessages === true;
+              // Also lists images inside multipart/related, the rule the Gloda
+              // path uses for isInline entries when inline images are not requested.
+              const includeRelatedImages = options.includeRelatedImages === true;
               // Keep the attachment walk's historical depth allowance. Body
               // extraction uses the stricter main-thread cap in its own consumer.
               const top = parseRawMimeEntity(rawBytes, { maxDepth: 33 });
@@ -7689,14 +8445,18 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const contentDisposition = entity.contentDisposition;
                 const ct = contentType.value || "text/plain";
                 const disposition = contentDisposition.value || "";
-                if (ct === "message/rfc822") return;
+                const isEmbeddedMessage = isRawMimeEmbeddedMessage(entity);
+                if (isEmbeddedMessage && !includeAttachedMessages) return;
                 if (ct.startsWith("multipart/")) {
                   const childInsideRelated = insideRelated || ct === "multipart/related";
-                  for (const child of entity.parts) walkPart(child, childInsideRelated);
+                  const children = skipDetachedSignatures && ct === "multipart/signed"
+                    ? entity.parts.slice(0, 1)
+                    : entity.parts;
+                  for (const child of children) walkPart(child, childInsideRelated);
                   return;
                 }
 
-                const filename = getRawMimeFilename(contentDisposition, contentType);
+                const filename = getRawMimeFilename(entity.headers);
                 const contentId = normalizeRawMimeContentId(
                   getRawMimeHeader(entity.headers, "content-id")
                 );
@@ -7705,8 +8465,11 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const hasNonTextFilename = !!filename && !ct.startsWith("text/");
                 const isInlineImage = ct.startsWith("image/") && disposition !== "attachment" &&
                   (insideRelated || disposition === "inline" || !!contentId);
-                if (!hasAttachmentDisposition && !hasInlineFilename && !hasNonTextFilename &&
-                    !(includeInlineImages && isInlineImage)) return;
+                // Attached messages qualify like other attachments: by an
+                // attachment disposition or a name, never as inline parts.
+                const isAttachment = hasAttachmentDisposition || hasInlineFilename || hasNonTextFilename;
+                if (!isAttachment && !(includeInlineImages && isInlineImage) &&
+                    !(includeRelatedImages && ct.startsWith("image/") && insideRelated)) return;
 
                 let bytes;
                 try {
@@ -7725,14 +8488,62 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   disposition,
                   partName: entity.partName,
                   isInline: isInlineImage,
+                  isAttachment,
+                  insideRelated,
                   bytes,
                 });
               }
 
-              const insideRelated = top.contentType.value === "multipart/related";
-              for (const child of top.parts) walkPart(child, insideRelated);
+              walkPart(top, false);
               return results;
             }
+            // BEGIN SYSTEM PRINCIPAL FETCH GUARD
+            // Attachment and inline-image bytes are fetched with the system principal.
+            // Message-part URLs come from Thunderbird's message services and use
+            // whatever scheme the account type registers (mailbox, imap, news,
+            // x-moz-ews, x-moz-graph, add-on stores), so they cannot be allow-listed.
+            // The one URL a message can control is an external attachment: libmime
+            // honours X-Mozilla-External-Attachment-URL for http, https and file, and
+            // the parsed attachment reports isExternal. Those are refused at the
+            // source (see isExternalAttachment) and never reach a channel. The
+            // deny-list below is defense in depth for schemes that are never a mail store.
+            const EXTERNAL_ATTACHMENT_ERROR = "External attachment link refused: its content is not stored in the message";
+            const SYSTEM_PRINCIPAL_DENIED_SCHEMES = new Set([
+              "file", "http", "https", "ftp", "data", "blob", "jar",
+              "resource", "chrome", "moz-extension", "about", "view-source",
+            ]);
+
+            // Fails closed: an attachment whose flag cannot be read counts as external.
+            function isExternalAttachment(att) {
+              try {
+                return !!att?.isExternal;
+              } catch {
+                return true;
+              }
+            }
+
+            // Mirrors URL parsing, which ignores tabs/newlines and strips leading
+            // C0 controls and spaces before reading the scheme.
+            function getFetchUrlScheme(url) {
+              if (typeof url !== "string") return null;
+              const normalized = url.replace(/[\t\n\r]/g, "").replace(/^[\x00-\x20]+/, "");
+              const match = /^([a-z][a-z0-9+.-]*):/i.exec(normalized);
+              return match ? match[1].toLowerCase() : null;
+            }
+
+            function isSystemPrincipalFetchDenied(url) {
+              if (typeof url !== "string") return true;
+              return SYSTEM_PRINCIPAL_DENIED_SCHEMES.has(getFetchUrlScheme(url));
+            }
+
+            function getSystemPrincipalFetchRefusal(url) {
+              if (!isSystemPrincipalFetchDenied(url)) return null;
+              const scheme = getFetchUrlScheme(url);
+              return scheme
+                ? `Refusing to fetch a ${scheme}: URL; it is not a mail-store URL`
+                : "Refusing to fetch an invalid URL";
+            }
+            // END SYSTEM PRINCIPAL FETCH GUARD
             // END RAW MIME ATTACHMENT HELPERS
 
             // BEGIN ENCRYPTED MESSAGE GUARD
@@ -7742,7 +8553,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (typeof rawHtml === "string" && truncateHtmlForParsing(rawHtml).truncated) {
                 return rawHtml.includes("-----BEGIN PGP MESSAGE-----");
               }
-              return typeof text === "string" && /(?:^|\r?\n)[^\S\r\n]*-----BEGIN PGP MESSAGE-----[^\S\r\n]*(?:\r?\n|$)/.test(text);
+              return typeof text === "string" && /(?:^|\r\n|\n|\r)[^\S\r\n]*-----BEGIN PGP MESSAGE-----[^\S\r\n]*(?:\r\n|\n|\r|$)/.test(text);
             }
 
             function hasInlinePgpBodyArmor(aMimeMsg, body, preferHtml = false) {
@@ -7766,8 +8577,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 ? "encrypted" : "clear";
             }
 
-            function isEncryptedMimeMessage(part) {
-              if (!part) return false;
+            function getMimePartContentTypes(part) {
               // Gloda's contentType omits parameters; prefer the full original header
               // for that type, while still inspecting a different structural type.
               const contentTypes = [].concat(part.headers?.["content-type"] || []);
@@ -7775,30 +8585,268 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   parseRawMimeHeaderValue(part.contentType).value)) {
                 contentTypes.push(part.contentType || "");
               }
-              const states = contentTypes.map(classifyMimeContentType);
-              if (states.some(state => state === "encrypted" || state === "unknown")) return true;
-              if (part.isEncrypted) return true;
-              const isHtml = contentTypes.some(value => parseRawMimeHeaderValue(value).value === "text/html");
-              if (hasInlinePgpArmor(part.body, isHtml ? part.body : null)) return true;
-              return Array.isArray(part.parts) && part.parts.some(isEncryptedMimeMessage);
+              return contentTypes;
             }
 
-            function classifyRawMessageEncryption(rawBytes, depth = 0) {
+            const DETACHED_SIGNATURE_PROTOCOLS = ["application/pgp-signature", "application/pkcs7-signature", "application/x-pkcs7-signature"];
+
+            // Some Thunderbird versions route RFC 1847 multipart/signed through the
+            // OpenPGP handler, whose libmime class derives from MimeEncrypted, so
+            // Gloda flags the container as encrypted and, without
+            // examineEncryptedParts, returns it with no children. That exact shape
+            // only means "unknown until the raw message is checked". Any other
+            // flagged part, including a flagged signed container that does have
+            // children (possibly decrypted leaves), stays encrypted. Protocol
+            // matching follows the approach proposed by @the78mole in #235.
+            function isEmptyFlaggedSignedContainer(part, contentTypes) {
+              if (!part.isEncrypted || !Array.isArray(part.parts) || part.parts.length !== 0) return false;
+              return contentTypes.every(value => {
+                const parsed = parseRawMimeHeaderValue(value);
+                return parsed.value === "multipart/signed" &&
+                  DETACHED_SIGNATURE_PROTOCOLS.includes(String(parsed.params.protocol || "").toLowerCase()) &&
+                  splitRawMimeHeaderParameters(value).slice(1).filter(param => /^protocol\s*=/i.test(param)).length === 1;
+              });
+            }
+
+            // Returns "encrypted", "clear", or "raw". "raw" means the tree holds
+            // nothing encrypted except empty flagged signed containers, so the
+            // caller must withhold unless classifyRawMessageEncryption on the
+            // stored message returns "clear". Callers must never refetch with
+            // examineEncryptedParts to fill such a container: that decrypts nested
+            // encrypted content.
+            function classifyMimeMessageEncryption(part) {
+              if (!part) return "clear";
+              const contentTypes = getMimePartContentTypes(part);
+              const states = contentTypes.map(classifyMimeContentType);
+              if (states.some(state => state === "encrypted" || state === "unknown")) return "encrypted";
+              const needsRaw = isEmptyFlaggedSignedContainer(part, contentTypes);
+              if (part.isEncrypted && !needsRaw) return "encrypted";
+              const isHtml = contentTypes.some(value => parseRawMimeHeaderValue(value).value === "text/html");
+              if (hasInlinePgpArmor(part.body, isHtml ? part.body : null)) return "encrypted";
+              let result = needsRaw ? "raw" : "clear";
+              for (const child of Array.isArray(part.parts) ? part.parts : []) {
+                const state = classifyMimeMessageEncryption(child);
+                if (state === "encrypted") return "encrypted";
+                if (state === "raw") result = "raw";
+              }
+              return result;
+            }
+
+            // BEGIN STRICT RAW MIME GATE
+            // The signed raw path only classifies MIME that every parser reads
+            // the same way. Each round of review found another construct that
+            // libmime reads differently from our parser (parameter quoting,
+            // RFC 2231 forms, boundary separators), so any deviation from this
+            // strict grammar withholds the message instead.
+            const STRICT_MIME_TOKEN = "[!#$%&'*+.0-9A-Z^_`a-z{|}~-]+";
+            const STRICT_MIME_TYPE_HEAD_RE = new RegExp(`^[ \\t]*${STRICT_MIME_TOKEN}/${STRICT_MIME_TOKEN}`);
+            const STRICT_MIME_DISPOSITION_HEAD_RE = new RegExp(`^[ \\t]*${STRICT_MIME_TOKEN}`);
+            const STRICT_MIME_PARAMETER_RE = new RegExp(
+              `[ \\t]*;[ \\t]*(${STRICT_MIME_TOKEN})[ \\t]*=[ \\t]*(${STRICT_MIME_TOKEN}|"[^"\\\\\\0\\r\\n]*")`, "y"
+            );
+            const STRICT_MIME_TAIL_RE = /[ \t]*;?[ \t]*$/y;
+            // RFC 2231 forms are accepted only for name and filename.
+            const STRICT_MIME_RFC2231_KEY_RE = /^(?:name|filename)\*(?:\d+\*?)?$/;
+            // Narrower than RFC 2046 bchars: no quotes (mimeVerify strips matching
+            // quotes from the boundary), no spaces (folding is normalised
+            // differently by each parser) and no other punctuation. Thunderbird,
+            // Outlook, Apple Mail, Gmail, K-9/FairEmail, Evolution and KMail
+            // boundaries all fit.
+            const STRICT_MIME_BOUNDARY_RE = /^[A-Za-z0-9_.=+-]{1,70}$/;
+            const STRICT_MIME_LINE_RE = /([^\r\n]*)(\r\n|\n|\r|$)/y;
+            const STRICT_MIME_SINGLE_HEADERS = ["content-type", "content-disposition", "content-transfer-encoding", "content-name", "x-sun-data-name"];
+
+            function isStrictRawMimeStructuredValue(value, headRe) {
+              const head = headRe.exec(value);
+              if (!head) return false;
+              let index = head[0].length;
+              const seen = new Set();
+              for (;;) {
+                STRICT_MIME_PARAMETER_RE.lastIndex = index;
+                const match = STRICT_MIME_PARAMETER_RE.exec(value);
+                if (!match) break;
+                const key = match[1].toLowerCase();
+                if (seen.has(key) || (key.includes("*") && !STRICT_MIME_RFC2231_KEY_RE.test(key))) return false;
+                seen.add(key);
+                index = STRICT_MIME_PARAMETER_RE.lastIndex;
+              }
+              STRICT_MIME_TAIL_RE.lastIndex = index;
+              if (!STRICT_MIME_TAIL_RE.test(value)) return false;
+              // Continuations must be complete and decodable, and a plain form
+              // next to them must name the same file.
+              for (const base of ["name", "filename"]) {
+                const out = { names: [], undecodable: false };
+                collectRawMimeParameterNames(value, base, out);
+                if (out.undecodable || new Set(out.names).size > 1) return false;
+              }
+              return true;
+            }
+
+            function isStrictlyWellFormedRawMime(rawBytes, depth = 0, defaultType = "text/plain") {
+              if (depth > 10) return false;
+              const raw = rawMimeToByteString(rawBytes);
+              // Header lines end with CRLF or LF; the block ends at the first
+              // empty line.
+              const headerLines = [];
+              let pos = 0;
+              let bodyStart = -1;
+              while (bodyStart < 0) {
+                STRICT_MIME_LINE_RE.lastIndex = pos;
+                const match = STRICT_MIME_LINE_RE.exec(raw);
+                if (match[2] === "\r") return false;
+                if (match[1] === "") {
+                  bodyStart = STRICT_MIME_LINE_RE.lastIndex;
+                } else {
+                  if (match[2] === "") return false; // no empty line ends the headers
+                  headerLines.push(match[1]);
+                  pos = STRICT_MIME_LINE_RE.lastIndex;
+                }
+              }
+              const headers = Object.create(null);
+              let current = null;
+              for (const line of headerLines) {
+                // No C0 control other than HT, and no DEL, in any header: libmime
+                // may decode escape sequences (e.g. ISO-2022-JP) into a name.
+                if (/[\x00-\x08\x0A-\x1F\x7F]/.test(line)) return false;
+                if (/^[ \t]/.test(line)) {
+                  if (!current) return false;
+                  current.value += line;
+                  continue;
+                }
+                // RFC 5322 field name: printable US-ASCII except ':'.
+                const match = /^([!-9;-~]+):(.*)$/.exec(line);
+                if (!match) return false;
+                current = { value: match[2] };
+                const name = match[1].toLowerCase();
+                (headers[name] ||= []).push(current);
+              }
+              const value = name => headers[name]?.[0]?.value;
+              if (STRICT_MIME_SINGLE_HEADERS.some(name => (headers[name] || []).length > 1)) return false;
+              const contentTypeValue = value("content-type");
+              const dispositionValue = value("content-disposition");
+              // The classifier and extractors read these headers through
+              // parseRawMimeHeaders, which normalises folding differently; both
+              // readings must give the same type and parameters.
+              const collapsedHeaders = parseRawMimeHeaders(raw.slice(0, bodyStart));
+              for (const [name, own] of [["content-type", contentTypeValue], ["content-disposition", dispositionValue]]) {
+                if (own === undefined) continue;
+                const mine = parseRawMimeHeaderValue(own);
+                const theirs = parseRawMimeHeaderValue(getRawMimeHeader(collapsedHeaders, name));
+                const keys = Object.keys(mine.params);
+                if (mine.value !== theirs.value || keys.length !== Object.keys(theirs.params).length ||
+                    keys.some(key => mine.params[key] !== theirs.params[key])) return false;
+              }
+              const encoding = (value("content-transfer-encoding") ?? "7bit").trim().toLowerCase();
+              if (contentTypeValue !== undefined &&
+                  !isStrictRawMimeStructuredValue(contentTypeValue, STRICT_MIME_TYPE_HEAD_RE)) return false;
+              if (dispositionValue !== undefined &&
+                  !isStrictRawMimeStructuredValue(dispositionValue, STRICT_MIME_DISPOSITION_HEAD_RE)) return false;
+              if (!/^(?:7bit|8bit|binary|base64|quoted-printable)$/.test(encoding)) return false;
+              if (["content-name", "x-sun-data-name"].some(name => /[\\"\0]/.test(value(name) ?? ""))) return false;
+
+              const contentType = parseRawMimeHeaderValue(contentTypeValue ?? defaultType);
+              const body = raw.slice(bodyStart);
+              if (contentType.value.startsWith("multipart/")) {
+                const boundary = contentType.params.boundary;
+                if (!/^(?:7bit|8bit|binary)$/.test(encoding) || !boundary || !STRICT_MIME_BOUNDARY_RE.test(boundary)) return false;
+                // Thunderbird's mimeVerify.sys.mjs splits multipart/signed itself
+                // with indexOf. So every occurrence of the delimiter anywhere in
+                // the body (preamble, parts and epilogue, which include all
+                // descendants) must start a line and end at the line break, or
+                // be the one closing delimiter. No padding and no lone CR.
+                if (/\r(?!\n)/.test(body)) return false;
+                const delimiter = `--${boundary}`;
+                let closed = false;
+                for (let index = body.indexOf(delimiter); index >= 0;
+                  index = body.indexOf(delimiter, index + delimiter.length)) {
+                  if (closed || (index > 0 && body[index - 1] !== "\n")) return false;
+                  const after = body.slice(index + delimiter.length, index + delimiter.length + 4);
+                  if (/^--(?:\r\n|\n|$)/.test(after)) closed = true;
+                  else if (!/^(?:\r\n|\n)/.test(after)) return false;
+                }
+                if (!closed) return false;
+                const parts = splitRawMimeMultipartBody(body, boundary);
+                const childType = getRawMimeDefaultChildType(contentType.value);
+                return parts.length > 0 && parts.every(part => isStrictlyWellFormedRawMime(part, depth + 1, childType));
+              }
+              if (RAW_MIME_EMBEDDED_MESSAGE_TYPES.has(contentType.value)) {
+                // RFC 2046 forbids encoding these, and older Thunderbird does not
+                // decode them, so an encoded one parses differently in libmime.
+                if (!/^(?:7bit|8bit|binary)$/.test(encoding)) return false;
+                return isStrictlyWellFormedRawMime(body, depth + 1);
+              }
+              return true;
+            }
+            // END STRICT RAW MIME GATE
+
+            // A line libmime's untyped-text class decodes into an attachment whose
+            // name could make it an embedded message or encrypted data. BinHex
+            // hides the name inside the encoded data, so any BinHex block counts.
+            function hasRawMimeEncodedProtectedFile(text) {
+              return String(text || "").split(/\r\n|\n|\r/).some(line => {
+                if (line.startsWith("(This file must be converted with BinHex")) return true;
+                const name = /^begin [0-7]{3,4} (.+)$/.exec(line)?.[1] ?? /^=ybegin .*\bname=(.*)$/.exec(line)?.[1];
+                return name !== undefined && RAW_MIME_PROTECTED_NAME_RE.test(name.trim());
+              });
+            }
+
+            // options.defaultType: type of a part without Content-Type.
+            // options.embeddedRoot: rawBytes is the whole of an embedded message.
+            // options.insideEmbedded: rawBytes is in an embedded message.
+            // options.signedRaw: require the strict libmime-differential checks
+            // for withheld clear-signed content or direct-send preflight
+            // (names, embedded roots, encoded files, header syntax). Other
+            // callers keep the 0.9.1 classification.
+            // options.rejectTruncatedHtml: direct sends require complete HTML
+            // classification and quoting, including the clear-signed raw fallback.
+            function classifyRawMessageEncryption(rawBytes, depth = 0, options = {}) {
+              const defaultType = options.defaultType || "text/plain";
+              const insideEmbedded = options.insideEmbedded === true;
+              const signedRaw = options.signedRaw === true;
+              const rejectTruncatedHtml = options.rejectTruncatedHtml === true;
               try {
                 if (depth > 10) return "unknown";
                 const raw = rawMimeToByteString(rawBytes);
+                if (signedRaw && depth === 0 && !isStrictlyWellFormedRawMime(raw)) return "unknown";
                 if (hasInlinePgpArmor(raw)) return "encrypted";
                 const split = findRawMimeHeaderBodySplit(raw);
                 if (!split) return "unknown";
                 const headers = parseRawMimeHeaders(split.header);
                 const lines = split.header.replace(/(?:\r\n|\r|\n)[ \t]+/g, " ").split(/\r\n|\r|\n/);
+                // libmime ends headers at the first empty line under any line
+                // terminator, so an empty line inside the block is ambiguous.
+                if (signedRaw && split.header !== "" && lines.some(line => !line)) return "unknown";
                 if (lines.some(line => line && !/^[!-9;-~]+:/.test(line)) ||
                     (headers["content-type"] || []).length > 1 ||
                     (headers["content-transfer-encoding"] || []).length > 1) return "unknown";
                 if (headers["content-type"] && !headers["content-type"][0]) return "unknown";
-                const contentTypeValue = getRawMimeHeader(headers, "content-type") || "text/plain";
+                const contentTypeValue = getRawMimeHeader(headers, "content-type") || defaultType;
                 const state = classifyMimeContentType(contentTypeValue);
                 if (state === "encrypted" || state === "unknown") return state;
+                // libmime gives a part with no or a generic type the class its
+                // name suggests, and creates an embedded message root without
+                // MIME-Version or Content-Type with no type at all. Withhold
+                // whenever such a name could select a message or S/MIME class.
+                const untyped = !headers["content-type"];
+                const names = getRawMimeNames(headers);
+                const hasNameHint = names.undecodable || names.names.length > 0;
+                if (signedRaw && options.embeddedRoot && untyped && !headers["mime-version"]) {
+                  // A pre-MIME embedded message must be plain text; a transfer
+                  // encoding there could carry opaque data libmime classes by name.
+                  const rootEncoding = getRawMimeHeader(headers, "content-transfer-encoding").trim().toLowerCase();
+                  if (hasNameHint || !/^(?:7bit|8bit|binary)?$/.test(rootEncoding)) return "unknown";
+                }
+                const typeValue = parseRawMimeHeaderValue(contentTypeValue).value;
+                if (signedRaw && (untyped || RAW_MIME_NAME_TYPED_CONTENT_TYPES.has(typeValue)) &&
+                    (names.undecodable || names.names.some(name => RAW_MIME_PROTECTED_NAME_RE.test(name)))) {
+                  return "unknown";
+                }
+                // An embedded message part's own name also withholds when it
+                // stands for S/MIME or PGP data, or cannot be decoded.
+                if (signedRaw && RAW_MIME_EMBEDDED_MESSAGE_TYPES.has(typeValue) &&
+                    (names.undecodable || names.names.some(name => RAW_MIME_PROTECTED_DATA_NAME_RE.test(name)))) {
+                  return "unknown";
+                }
                 const contentType = parseRawMimeHeaderValue(contentTypeValue);
                 const encoding = getRawMimeHeader(headers, "content-transfer-encoding").trim().toLowerCase();
                 if (!/^(?:7bit|8bit|binary|base64|quoted-printable)?$/.test(encoding)) return "unknown";
@@ -7811,7 +8859,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   }
                   const parts = splitRawMimeMultipartBody(split.body, boundary);
                   if (!parts.length) return "unknown";
-                  const states = parts.map(part => classifyRawMessageEncryption(part, depth + 1));
+                  const childType = getRawMimeDefaultChildType(contentType.value);
+                  const states = parts.map(part => classifyRawMessageEncryption(part, depth + 1, {
+                    defaultType: childType,
+                    insideEmbedded,
+                    signedRaw,
+                    rejectTruncatedHtml,
+                  }));
                   return states.includes("encrypted") ? "encrypted" : states.includes("unknown") ? "unknown" : "clear";
                 }
                 if (encoding === "base64" && split.body.trim() && !isValidBase64(split.body.replace(/\s/g, ""))) return "unknown";
@@ -7820,7 +8874,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (!bytes) return "unknown";
                 const decoded = rawMimeToByteString(bytes);
                 if (hasInlinePgpArmor(decoded)) return "encrypted";
-                if (contentType.value === "message/rfc822") return classifyRawMessageEncryption(decoded, depth + 1);
+                // Embedded messages are classified as whole messages, as libmime
+                // renders them.
+                if (RAW_MIME_EMBEDDED_MESSAGE_TYPES.has(contentType.value)) {
+                  // Same rule as the strict gate on the signed raw path.
+                  if (signedRaw && !/^(?:7bit|8bit|binary)?$/.test(encoding)) return "unknown";
+                  return classifyRawMessageEncryption(decoded, depth + 1, { embeddedRoot: true, insideEmbedded: true, signedRaw, rejectTruncatedHtml });
+                }
                 if (contentType.value.startsWith("text/")) {
                   const charsetParams = splitRawMimeHeaderParameters(contentTypeValue).slice(1)
                     .filter(param => /^charset(?:\*[^=\s]*)?\s*=/i.test(param));
@@ -7828,12 +8888,85 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       (!/^charset\s*=/i.test(charsetParams[0]) || !contentType.params.charset))) return "unknown";
                   const text = decodeRawMimeTextPart({ headers, body: split.body, contentType: { value: "text/plain" } });
                   if (!text || text.charsetFallback) return "unknown";
-                  if (hasInlinePgpArmor(text.text, contentType.value === "text/html" ? text.text : null)) return "encrypted";
+                  if (signedRaw && (untyped || insideEmbedded) && hasRawMimeEncodedProtectedFile(text.text)) return "unknown";
+                  const isHtml = contentType.value === "text/html";
+                  if (rejectTruncatedHtml && isHtml && truncateHtmlForParsing(text.text).truncated) return "unknown";
+                  if (hasInlinePgpArmor(text.text, isHtml ? text.text : null)) return "encrypted";
+                  // Match the structured-body check: invisible characters and HTML
+                  // markup must not hide a standalone armor line.
+                  if (hasInlinePgpArmor(stripInvisibleCharacters(text.text))) return "encrypted";
+                  if (isHtml) {
+                    let visible;
+                    try {
+                      visible = stripHtml(text.text, true);
+                    } catch {
+                      return "unknown"; // No reliable HTML classification.
+                    }
+                    if (hasInlinePgpArmor(visible, text.text)) return "encrypted";
+                  }
                 }
                 return contentType.value ? "clear" : "unknown";
               } catch {
                 return "unknown";
               }
+            }
+
+            // Top-level multipart/signed, from the stored message's own headers.
+            // Thunderbird versions differ in how Gloda presents such a message
+            // (an empty flagged container, or an unflagged one with children),
+            // so the signed-message checks key off the raw headers instead.
+            function isRawTopLevelMultipartSigned(rawBytes) {
+              const split = findRawMimeHeaderBodySplit(rawMimeToByteString(rawBytes));
+              if (!split) return false;
+              return (parseRawMimeHeaders(split.header)["content-type"] || [])
+                .some(value => parseRawMimeHeaderValue(value).value === "multipart/signed");
+            }
+
+            // The same signal from Gloda's root headers, before any raw read.
+            function isMimeTopLevelMultipartSigned(aMimeMsg) {
+              return [].concat(aMimeMsg?.headers?.["content-type"] || [])
+                .some(value => parseRawMimeHeaderValue(value).value === "multipart/signed");
+            }
+
+            // Reads the stored message of a top-level signed message and applies
+            // the signed-message checks. Returns { raw } when it is "clear",
+            // otherwise { state } ("encrypted" or "unknown"; read failures are
+            // "unknown"). Direct preflight supplies its bounded raw snapshot
+            // and deadline so quoting never rereads the original.
+            function checkSignedRawMessage(msgHdr, { raw, deadline } = {}) {
+              try {
+                if (raw === undefined) raw = readBoundedRawMessage(msgHdr, deadline);
+              } catch (e) {
+                console.error("thunderbird-mcp: signed message raw read failed:", e);
+                return { state: "unknown" };
+              }
+              if (deadline !== undefined && Date.now() >= deadline) return { state: "unknown" };
+              const state = classifyRawMessageEncryption(raw, 0, { signedRaw: true });
+              if (deadline !== undefined && Date.now() >= deadline) return { state: "unknown" };
+              return state === "clear" ? { raw } : { state };
+            }
+
+            // Plain-text body for direct reply/forward quoting while the encrypted
+            // message preference applies. Returns null when the message must be
+            // withheld, otherwise { body } plus { raw } when the body came from the
+            // stored message because Gloda withheld a clear-signed container.
+            function getDirectQuoteContent(msgHdr, aMimeMsg, allowEncrypted, rawSnapshot) {
+              if (allowEncrypted) return { body: extractPlainTextBody(aMimeMsg) };
+              if (!aMimeMsg) return null;
+              const state = classifyMimeMessageEncryption(aMimeMsg);
+              if (state === "encrypted") return null;
+              if (state === "clear") {
+                // A signed message Gloda shows with its children still gets the
+                // same raw checks as one Gloda withholds.
+                if (isMimeTopLevelMultipartSigned(aMimeMsg) && !checkSignedRawMessage(msgHdr, rawSnapshot).raw) return null;
+                const body = extractPlainTextBody(aMimeMsg);
+                return hasInlinePgpBodyArmor(aMimeMsg, body) ? null : { body };
+              }
+              const { raw } = checkSignedRawMessage(msgHdr, rawSnapshot);
+              if (!raw) return null;
+              const part = extractBodyPartFromRawMime(raw, "text");
+              const body = !part ? "" : part.isHtml ? stripHtml(part.text) : stripInvisibleCharacters(part.text);
+              return hasInlinePgpArmor(body) ? null : { body, raw };
             }
 
             // BEGIN PROTECTED SUBJECT HELPERS
@@ -7955,9 +9088,24 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       return;
                     }
 
-                    if (!allowEncrypted && isEncryptedMimeMessage(aMimeMsg)) {
+                    const encryptionState = allowEncrypted ? "clear" : classifyMimeMessageEncryption(aMimeMsg);
+                    if (encryptionState === "encrypted") {
                       resolve(encryptedMessagePlaceholder(msgHdr));
                       return;
+                    }
+                    // Gloda withheld a clear-signed container's children. Content
+                    // then comes only from the stored message, after
+                    // classifyRawMessageEncryption returns "clear" for it (the raw
+                    // source mode and the body fallback below both check that).
+                    const useRawContent = encryptionState === "raw";
+                    // Thunderbird versions that show a signed container with its
+                    // children skip the "raw" path; apply the same raw checks.
+                    if (!allowEncrypted && !useRawContent && !rawSource && isMimeTopLevelMultipartSigned(aMimeMsg)) {
+                      const checked = checkSignedRawMessage(msgHdr);
+                      if (!checked.raw) {
+                        resolve(encryptedMessagePlaceholder(msgHdr, checked.state === "unknown"));
+                        return;
+                      }
                     }
 
                     // Raw source mode: return full RFC 2822 message
@@ -7969,7 +9117,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                         // Latin-1 default preserves raw bytes; UTF-8 corrupts 8-bit content.
                         const raw = readMessageStreamFully(stream);
                         if (!allowEncrypted) {
-                          const state = classifyRawMessageEncryption(raw);
+                          const state = classifyRawMessageEncryption(raw, 0, {
+                            signedRaw: useRawContent || isRawTopLevelMultipartSigned(raw),
+                          });
                           if (state !== "clear") {
                             resolve(encryptedMessagePlaceholder(msgHdr, state === "unknown"));
                             return;
@@ -7994,7 +9144,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     }
 
                     const requestedBodyFormat = bodyFormat || "markdown";
-                    const fmt = extractFormattedBody(aMimeMsg, requestedBodyFormat);
+                    const fmt = useRawContent
+                      ? { body: "", bodyIsHtml: false }
+                      : extractFormattedBody(aMimeMsg, requestedBodyFormat);
                     let body = fmt.body;
                     let bodyIsHtml = fmt.bodyIsHtml;
                     let bodyNote = "";
@@ -8005,7 +9157,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                     // Bound all synchronous raw-MIME work with the existing
                     // attachment-recovery ceiling.
-                    const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+                    const MAX_ATTACHMENT_BYTES = RAW_MESSAGE_MAX_BYTES;
                     let rawMimeContent = null;
                     let rawMimeAttachmentParts = null;
                     let rawMimePartsWithInlineImages = null;
@@ -8013,6 +9165,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                     // If structured MIME extraction failed, try the raw stream for
                     // local mbox folders where MsgHdrToMimeMessage returns empty parts.
+                    // A withheld clear-signed container always takes this path.
                     if (!body) {
                       const fallbackContext = `thunderbird-mcp: raw MIME body fallback (${msgHdr.messageId})`;
                       let rawStream = null;
@@ -8022,7 +9175,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                         // Latin-1 default preserves raw bytes for transfer decoding.
                         rawMimeContent = readMessageStreamFully(rawStream, MAX_ATTACHMENT_BYTES);
                         if (!allowEncrypted) {
-                          const state = classifyRawMessageEncryption(rawMimeContent);
+                          const state = classifyRawMessageEncryption(rawMimeContent, 0, {
+                            signedRaw: useRawContent || isRawTopLevelMultipartSigned(rawMimeContent),
+                          });
                           if (state !== "clear") {
                             resolve(encryptedMessagePlaceholder(msgHdr, state === "unknown"));
                             return;
@@ -8042,6 +9197,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                             bodyNote = bodyDiagnostic.bodyNote ||
                               "raw MIME body extraction found no suitable text part";
                             console.error(`${fallbackContext}: ${bodyNote}`);
+                          } else if (!allowEncrypted && hasInlinePgpBodyArmor(
+                            { contentType: extracted.isHtml ? "text/html" : "text/plain", body: extracted.text },
+                            extracted.text,
+                            requestedBodyFormat !== "text"
+                          )) {
+                            // The raw classifier and the structured-body check must
+                            // agree before fallback content is returned.
+                            resolve(encryptedMessagePlaceholder(msgHdr));
+                            return;
                           } else {
                             if (extracted.charsetFallback) {
                               console.error(
@@ -8123,7 +9287,48 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       return String(rawContentId).trim().replace(/^<+|>+$/g, "").trim();
                     }
 
-                    if (aMimeMsg && aMimeMsg.allUserAttachments) {
+                    if (useRawContent) {
+                      // Gloda saw none of the signed content, so list attachments
+                      // from the stored message, which already classified "clear".
+                      // Bytes come from that message; no message-part URL is
+                      // fetched through libmime.
+                      let rawParts = [];
+                      try {
+                        rawParts = parseAttachmentPartsFromRawMime(rawMimeContent, {
+                          includeInlineImages,
+                          skipDetachedSignatures: true,
+                          includeAttachedMessages: true,
+                          includeRelatedImages: !includeInlineImages,
+                        });
+                      } catch (e) {
+                        console.error("thunderbird-mcp: signed message attachment parse failed:", e);
+                        bodyNote = bodyNote || "attachments could not be parsed from the signed message";
+                      }
+                      for (const part of rawParts) {
+                        // Without the opt-in, the Gloda path marks images inside
+                        // multipart/related as inline; keep that rule here.
+                        const isInline = includeInlineImages
+                          ? part.isInline
+                          : part.contentType.startsWith("image/") && part.insideRelated;
+                        const info = {
+                          name: part.filename || (isInline ? `inline_${part.partName}` : ""),
+                          contentType: part.contentType,
+                          size: part.bytes.length,
+                          isInline,
+                        };
+                        if (isInline) info.partName = part.partName;
+                        if (isInline && includeInlineImages) info.contentId = part.contentId || null;
+                        attachments.push(info);
+                        attachmentSources.push({ info, url: "", size: info.size, bytes: part.bytes });
+                        if (isInline && includeInlineImages) {
+                          inlineImageSources.push({
+                            info, url: "", size: info.size, partName: part.partName, bytes: part.bytes,
+                          });
+                        }
+                      }
+                    }
+
+                    if (!useRawContent && aMimeMsg && aMimeMsg.allUserAttachments) {
                       for (const att of aMimeMsg.allUserAttachments) {
                         const info = {
                           name: att?.name || "",
@@ -8131,10 +9336,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                           size: typeof att?.size === "number" ? att.size : null,
                           isInline: false,
                         };
+                        // An external attachment's URL is controlled by the message
+                        // (http, https or file), so drop it here; saving and inline
+                        // reads report EXTERNAL_ATTACHMENT_ERROR instead.
+                        const external = isExternalAttachment(att);
                         const source = {
                           info,
-                          url: att?.url || "",
-                          size: typeof att?.size === "number" ? att.size : null
+                          url: external ? "" : (att?.url || ""),
+                          size: typeof att?.size === "number" ? att.size : null,
+                          external
                         };
                         attachments.push(info);
                         attachmentSources.push(source);
@@ -8156,7 +9366,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     // an explicit attachment disposition never does. URLs are resolved
                     // through the message service because imap-message:// is not
                     // directly fetchable by NetUtil.
-                    if (aMimeMsg) {
+                    if (!useRawContent && aMimeMsg) {
                       // For the opt-in path this set only deduplicates the MIME-tree
                       // walk. allUserAttachments is reconciled after collection so a
                       // named inline image remains eligible for an image block.
@@ -8237,6 +9447,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                             : null;
                           let info;
                           let fallbackUrl = "";
+                          let fallbackExternal = false;
                           if (includeInlineImages && correlation.matchedKnownAttachment) {
                             const knownRecord = correlation.metadataRecord;
                             info = knownRecord.info;
@@ -8249,6 +9460,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                             info.isInline = true;
                             info.contentId = contentId || knownRecord.contentId || null;
                             fallbackUrl = knownRecord.source?.url || "";
+                            fallbackExternal = knownRecord.source?.external === true;
                           } else {
                             info = {
                               name,
@@ -8263,11 +9475,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                               attachmentSources.push({ info, url: partUrl, size: info.size });
                             }
                           }
+                          // partUrl comes from the message service, not from message
+                          // content, so it needs no guard; only the fallback taken from
+                          // an attachment record can carry a message-controlled URL.
                           inlineImageSources.push({
                             info,
                             url: partUrl || fallbackUrl,
                             size: info.size,
                             partName: part.partName,
+                            external: !partUrl && fallbackExternal,
                           });
                         }
                       }
@@ -8276,7 +9492,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     // Recover Content-ID from the raw MIME tree for attribution. This
                     // only runs for the opt-in path; default getMessage output and I/O
                     // remain unchanged.
-                    if (includeInlineImages && inlineImageSources.length > 0) {
+                    if (!useRawContent && includeInlineImages && inlineImageSources.length > 0) {
                       const parsed = getRawMimeAttachmentParts(true);
                       if (!parsed.error) {
                         const rawInlineParts = (parsed.parts || []).filter(part => part.isInline);
@@ -8323,8 +9539,26 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                     function fetchInlineImageBase64(source) {
                       return new Promise((resolve) => {
+                        // Largest decoded payload whose base64 representation fits
+                        // exactly inside the per-image encoded budget.
+                        const maxRawBytes = Math.floor(MAX_INLINE_IMAGE_BASE64_BYTES / 4) * 3;
+                        if (source.bytes) {
+                          resolve(source.bytes.length > maxRawBytes
+                            ? { error: `Image exceeds per-image base64 limit (${MAX_INLINE_IMAGE_BASE64_BYTES} bytes)` }
+                            : { data: encodeByteStringToBase64(rawMimeToByteString(source.bytes)) });
+                          return;
+                        }
+                        if (source.external) {
+                          resolve({ error: EXTERNAL_ATTACHMENT_ERROR });
+                          return;
+                        }
                         if (!source.url) {
                           resolve({ error: "Inline image has no fetchable message-part URL" });
+                          return;
+                        }
+                        const fetchRefusal = getSystemPrincipalFetchRefusal(source.url);
+                        if (fetchRefusal) {
+                          resolve({ error: fetchRefusal });
                           return;
                         }
                         try {
@@ -8344,9 +9578,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                               }
                               // Message-part channels can report the parent message's
                               // contentLength, so enforce the limit on bytes read below.
-                              // Largest decoded payload whose base64 representation fits
-                              // exactly inside the per-image encoded budget.
-                              const maxRawBytes = Math.floor(MAX_INLINE_IMAGE_BASE64_BYTES / 4) * 3;
                               let byteString;
                               try {
                                 byteString = readMessageStreamFully(inputStream, maxRawBytes);
@@ -8626,11 +9857,25 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                       return { size: recoveredSize };
                     }
 
-                                        const saveOne = ({ info, url, size }, index) =>
+                                        const saveOne = ({ info, url, size, bytes, external }, index) =>
                                           new Promise((done) => {
                         try {
-                          if (!url) {
+                          if (external) {
+                            info.error = EXTERNAL_ATTACHMENT_ERROR;
+                            done();
+                            return;
+                          }
+                          if (!url && !bytes) {
                             info.error = "Missing attachment URL";
+                            done();
+                            return;
+                          }
+
+                          // Defense in depth: refuse schemes that are never a mail store
+                          // before any file is created.
+                          const fetchRefusal = bytes ? null : getSystemPrincipalFetchRefusal(url);
+                          if (fetchRefusal) {
+                            info.error = fetchRefusal;
                             done();
                             return;
                           }
@@ -8654,6 +9899,19 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                             file.createUnique(Ci.nsIFile.NORMAL_FILE_TYPE, 0o600);
                           } catch (e) {
                             info.error = `Failed to create file: ${e}`;
+                            done();
+                            return;
+                          }
+
+                          if (bytes) {
+                            // Already decoded from the classified raw message.
+                            try {
+                              writeBytesToFile(file, bytes);
+                              info.filePath = file.path;
+                            } catch (e) {
+                              info.error = `Write failed: ${e}`;
+                              try { file.remove(false); } catch {}
+                            }
                             done();
                             return;
                           }
@@ -8823,6 +10081,237 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
             // END MESSAGE READ TOOLS
 
+            // BEGIN DIRECT SEND ENCRYPTION GUARD
+            const DIRECT_SEND_REVIEW_INSTRUCTION = "Use skipReview: false to open the review window, where Thunderbird applies its own encryption.";
+            const AUTO_ENABLE_ENCRYPTION_PREF = "mail.e2ee.auto_enable";
+
+            // Searched for identity policy readers: readAccessListPref supplies
+            // the strict pref-type pattern, but no identity encryption guard exists.
+            // nsIMsgIdentity.encryptionPolicy masks failed preference reads as 0.
+            function getDirectSendIdentityError(identity) {
+              try {
+                const key = identity?.key;
+                if (typeof key !== "string" || !key.trim()) throw new Error("Missing identity key");
+                let configured = false;
+                for (const [name, type] of [
+                  ["encryptionpolicy", Ci.nsIPrefBranch.PREF_INT],
+                  ["openpgp_key_id", Ci.nsIPrefBranch.PREF_STRING],
+                  ["encryption_cert_name", Ci.nsIPrefBranch.PREF_STRING],
+                ]) {
+                  let pref = `mail.identity.${key}.${name}`;
+                  if (Services.prefs.getPrefType(pref) === Ci.nsIPrefBranch.PREF_INVALID) {
+                    pref = `mail.identity.default.${name}`;
+                  }
+                  if (Services.prefs.getPrefType(pref) !== type) throw new Error("Invalid identity preference type");
+                  if (type === Ci.nsIPrefBranch.PREF_INT) {
+                    const policy = Services.prefs.getIntPref(pref);
+                    if (!Number.isInteger(policy) || policy < 0) throw new Error("Invalid encryption policy");
+                    if (policy > 0) {
+                      return `Unreviewed sending is blocked because the identity requires encryption. ${DIRECT_SEND_REVIEW_INSTRUCTION}`;
+                    }
+                  } else {
+                    const value = Services.prefs.getStringPref(pref);
+                    if (typeof value !== "string") throw new Error("Invalid encryption configuration");
+                    configured ||= value.length > 0;
+                  }
+                }
+                // A keyless identity cannot auto-encrypt, even if this global
+                // preference is enabled or cannot be read.
+                if (configured) {
+                  if (Services.prefs.getPrefType(AUTO_ENABLE_ENCRYPTION_PREF) !== Ci.nsIPrefBranch.PREF_BOOL) {
+                    throw new Error("Invalid automatic encryption preference");
+                  }
+                  const autoEnable = Services.prefs.getBoolPref(AUTO_ENABLE_ENCRYPTION_PREF);
+                  if (typeof autoEnable !== "boolean") throw new Error("Invalid automatic encryption setting");
+                  if (autoEnable) {
+                    return `Unreviewed sending is blocked because automatic encryption is enabled for this identity. ${DIRECT_SEND_REVIEW_INSTRUCTION}`;
+                  }
+                }
+                return null;
+              } catch {
+                return `Unreviewed sending is blocked because the identity's encryption settings could not be read. ${DIRECT_SEND_REVIEW_INSTRUCTION}`;
+              }
+            }
+            // END DIRECT SEND ENCRYPTION GUARD
+
+            // BEGIN DIRECT SEND ORIGINAL GUARD
+            const DIRECT_SEND_ORIGINAL_ERROR = `Direct reply/forward of encrypted messages is blocked, including protected or unknown MIME content. ${DIRECT_SEND_REVIEW_INSTRUCTION}`;
+            const DIRECT_SEND_RAW_ERROR = `${DIRECT_SEND_ORIGINAL_ERROR} The complete original could not be retrieved within the direct-send limits. You can also make the folder available offline and retry.`;
+            // Leaves room for the 120s sender within the bridge's 150s mail timeout.
+            const DIRECT_SEND_PREFLIGHT_TIMEOUT_MS = 15000;
+
+            // Searched for MIME byte budgets: truncateHtmlForParsing already
+            // counts UTF-8 without allocating encoded copies. Reuse that count
+            // across the tree and refuse anything our HTML parsing would trim.
+            function isDirectSendMimeComplete(mime, deadline) {
+              const pending = [mime];
+              const seen = new Set();
+              let remaining = RAW_MESSAGE_MAX_BYTES;
+              let htmlRemaining = MAX_HTML_PARSE_BYTES;
+              while (pending.length) {
+                if (Date.now() >= deadline) return false;
+                const part = pending.pop();
+                if (!part || typeof part !== "object" || seen.has(part) ||
+                    part.truncated || part.isTruncated || part.bodyTruncated) return false;
+                seen.add(part);
+                if (part.body !== undefined) {
+                  if (typeof part.body !== "string") return false;
+                  const isHtml = getMimePartContentTypes(part).some(
+                    value => parseRawMimeHeaderValue(value).value === "text/html"
+                  );
+                  const measured = truncateHtmlForParsing(part.body, isHtml ? Math.min(remaining, htmlRemaining) : remaining);
+                  if (measured.truncated) return false;
+                  remaining -= measured.bytes;
+                  if (isHtml) htmlRemaining -= measured.bytes;
+                }
+                if (part.parts !== undefined) {
+                  if (!Array.isArray(part.parts)) return false;
+                  for (const child of part.parts) pending.push(child);
+                }
+              }
+              return Date.now() < deadline;
+            }
+
+            // Gloda can decrypt S/MIME before hiding its parts, even with
+            // examineEncryptedParts disabled. Prove the stored MIME is clear
+            // before invoking it. Reuse the strict raw checks to reject names
+            // and syntax that libmime could interpret as protected content.
+            function getDirectSendOriginal(msgHdr) {
+              return new Promise(resolve => {
+                const deadline = Date.now() + DIRECT_SEND_PREFLIGHT_TIMEOUT_MS;
+                let settled = false;
+                let timer = null;
+                let rawRequest = null;
+                let failure = DIRECT_SEND_RAW_ERROR;
+                // Reuse the send helper's settle-once timer pattern. Gloda has
+                // no public cancellation handle, so ignore every late callback.
+                const settle = result => {
+                  if (settled) return;
+                  settled = true;
+                  try { timer?.cancel(); } catch {}
+                  timer = null;
+                  try { rawRequest?.cancel(Cr.NS_BINDING_ABORTED); } catch {}
+                  rawRequest = null;
+                  resolve(Date.now() >= deadline ? { error: failure } : result);
+                };
+                // Both local reads and raw-only IMAP retrieval feed the same
+                // existing classification and structured checks.
+                const inspectRaw = raw => {
+                  if (settled) return;
+                  failure = DIRECT_SEND_ORIGINAL_ERROR;
+                  try {
+                    if (settled || Date.now() >= deadline ||
+                        classifyRawMessageEncryption(raw, 0, { signedRaw: true, rejectTruncatedHtml: true }) !== "clear" ||
+                        Date.now() >= deadline) {
+                      settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                      return;
+                    }
+                    const { MsgHdrToMimeMessage } = ChromeUtils.importESModule(
+                      "resource:///modules/gloda/MimeMessage.sys.mjs"
+                    );
+                    if (settled || Date.now() >= deadline) {
+                      settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                      return;
+                    }
+                    // An uncached original may still need downloading for Gloda.
+                    // Its raw bytes have already passed the non-decrypting guard.
+                    MsgHdrToMimeMessage(msgHdr, null, (_msgHdr, mime) => {
+                      if (settled) return;
+                      try {
+                        if (!isDirectSendMimeComplete(mime, deadline)) {
+                          settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                          return;
+                        }
+                        const quoted = getDirectQuoteContent(msgHdr, mime, false, { raw, deadline });
+                        if (!quoted || typeof quoted.body !== "string" ||
+                            !isDirectSendMimeComplete({ body: quoted.body }, deadline)) {
+                          settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                          return;
+                        }
+                        settle({ mime, quoted, deadline });
+                      } catch {
+                        settle({ error: DIRECT_SEND_ORIGINAL_ERROR });
+                      }
+                    }, true, { examineEncryptedParts: false, saneBodySize: false });
+                  } catch {
+                    settle({ error: failure });
+                  }
+                };
+                try {
+                  timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+                  timer.initWithCallback({
+                    notify() { settle({ error: failure }); },
+                  }, DIRECT_SEND_PREFLIGHT_TIMEOUT_MS, Ci.nsITimer.TYPE_ONE_SHOT);
+                  if (settled || Date.now() >= deadline) {
+                    settle({ error: failure });
+                    return;
+                  }
+                  let raw;
+                  try {
+                    raw = readBoundedRawMessage(msgHdr, deadline);
+                  } catch (error) {
+                    if (error?.isStreamSizeLimit || Date.now() >= deadline ||
+                        msgHdr.folder.server.type !== "imap") {
+                      settle({ error: failure });
+                      return;
+                    }
+                    // Searched for raw streaming: readBoundedRawMessage is local
+                    // only. Reuse the listener probe's bounded read/cancel pattern
+                    // with the message service's converter explicitly disabled.
+                    raw = "";
+                    const msgURI = msgHdr.folder.getUriForMsg(msgHdr);
+                    MailServices.messageServiceFromURI(msgURI).streamMessage(msgURI, {
+                      QueryInterface: ChromeUtils.generateQI(["nsIStreamListener"]),
+                      onStartRequest(request) {
+                        rawRequest = request;
+                        if (settled) {
+                          try { request.cancel(Cr.NS_BINDING_ABORTED); } catch {}
+                          rawRequest = null;
+                        } else if (Date.now() >= deadline) {
+                          settle({ error: failure });
+                        }
+                      },
+                      onDataAvailable(_request, stream, _offset, count) {
+                        if (settled) return;
+                        try {
+                          if (Date.now() >= deadline || count > RAW_MESSAGE_MAX_BYTES - raw.length) {
+                            settle({ error: failure });
+                            return;
+                          }
+                          while (count > 0) {
+                            const length = Math.min(count, MESSAGE_STREAM_READ_CHUNK_BYTES);
+                            const bytes = NetUtil.readInputStreamToString(stream, length);
+                            if (bytes.length !== length || Date.now() >= deadline) {
+                              settle({ error: failure });
+                              return;
+                            }
+                            raw += bytes;
+                            count -= length;
+                          }
+                        } catch {
+                          settle({ error: failure });
+                        }
+                      },
+                      onStopRequest(_request, status) {
+                        rawRequest = null;
+                        if (settled) return;
+                        if (!Components.isSuccessCode(status) || Date.now() >= deadline) {
+                          settle({ error: failure });
+                          return;
+                        }
+                        inspectRaw(raw);
+                      },
+                    }, null, null, false, "", false);
+                    return;
+                  }
+                  inspectRaw(raw);
+                } catch {
+                  settle({ error: failure });
+                }
+              });
+            }
+            // END DIRECT SEND ORIGINAL GUARD
+
             /**
              * Composes a new email. Opens a compose window for review, or sends
              * directly when skipReview is true.
@@ -8845,8 +10334,17 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (skipReview && isSkipReviewBlocked()) {
                   return { error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review window instead." };
                 }
+                const selectedIdentity = {};
+                const identityResult = setComposeIdentity(selectedIdentity, from, null);
+                if (identityResult && identityResult.error) return identityResult;
+                if (skipReview) {
+                  const error = getDirectSendIdentityError(selectedIdentity.identity);
+                  if (error) return { error };
+                }
+                const { descs: fileDescs } = filePathsToAttachDescs(attachments);
                 const msgComposeParams = Cc["@mozilla.org/messengercompose/composeparams;1"]
                   .createInstance(Ci.nsIMsgComposeParams);
+                msgComposeParams.identity = selectedIdentity.identity;
 
                 const composeFields = Cc["@mozilla.org/messengercompose/composefields;1"]
                   .createInstance(Ci.nsIMsgCompFields);
@@ -8858,10 +10356,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                 msgComposeParams.type = Ci.nsIMsgCompType.New;
                 msgComposeParams.composeFields = composeFields;
-
-                const identityResult = setComposeIdentity(msgComposeParams, from, null);
-                if (identityResult && identityResult.error) return identityResult;
-                const shouldUseSignature = resolveSignaturePreference(useSignature, includeSignature, true);
 
                 // Match body shape and format to caller intent / identity pref.
                 // When the resolved mode is plain, ship a plain body -- the HTML
@@ -8878,15 +10372,13 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   composeFields.body = body || "";
                 }
 
-                const { descs: fileDescs } = filePathsToAttachDescs(attachments);
-
                 if (skipReview) {
                   // Direct send bypasses the compose window, so the identity
                   // signature has to be appended here. The review path below
                   // must NOT get it -- Thunderbird adds it when the window
                   // opens, and doing both would duplicate it.
-                  composeFields.body = buildBodyWithSignature(body, msgComposeParams.identity, useHtml, isHtml, shouldUseSignature);
-                  return sendMessageDirectly(composeFields, msgComposeParams.identity, fileDescs, null, Ci.nsIMsgCompType.New, Ci.nsIMsgCompDeliverMode.Now, useHtml ? "text/html" : "text/plain").then(result => {
+                  composeFields.body = buildBodyWithSignature(body, msgComposeParams.identity, useHtml, isHtml, includeSignature);
+                  return sendThroughCompose(msgComposeParams, fileDescs, useHtml).then(result => {
                     if (result.success) {
                       let msg = "Message sent";
                       result.message = msg;
@@ -8902,7 +10394,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 // sendMail call -- or the user simply clicking an older compose
                 // window while this one opens -- would steal or drop the
                 // attachments. composeFields binds them to this exact message,
-                // exactly like the direct-send path (sendMessageDirectly).
+                // exactly like the direct-send path (sendThroughCompose).
                 for (const att of descsToMsgAttachments(fileDescs)) {
                   composeFields.addAttachment(att);
                 }
@@ -9116,40 +10608,56 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * Review path uses Thunderbird's native reply compose flow so it can
              * build the quoted original, place the identity signature according
              * to user preferences, and set threading headers/disposition flags.
-             * skipReview still uses direct send, so it keeps a manual quoted body
-             * and manually marks the original as replied after a successful send.
+             * skipReview sends through a windowless nsIMsgCompose, so it keeps a
+             * manual quoted body. Thunderbird marks the original as replied.
              *
              * saveAsDraft runs the same native review flow, then saves the reply
              * to Drafts and closes the window instead of leaving it open.
              */
 	            // BEGIN REPLY TOOL
-	            function replyToMessage(messageId, folderPath, body, replyAll, isHtml, to, cc, bcc, from, attachments, skipReview, saveAsDraft, useSignature) {
-	              return new Promise((resolve) => {
-	                try {
-	                  if (skipReview && saveAsDraft) {
-	                    resolve({ error: "saveAsDraft cannot be combined with skipReview" });
-	                    return;
+	            async function replyToMessage(messageId, folderPath, body, replyAll, isHtml, to, cc, bcc, from, attachments, skipReview, saveAsDraft) {
+	              try {
+	                if (skipReview && saveAsDraft) {
+	                  return { error: "saveAsDraft cannot be combined with skipReview" };
+	                }
+	                if (saveAsDraft && !isToolEnabled("saveDraft")) {
+	                  return { error: "saveAsDraft requires the saveDraft tool to be enabled" };
+	                }
+	                if (skipReview && isSkipReviewBlocked()) {
+	                  return { error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review window instead." };
+	                }
+	                const found = findMessage(messageId, folderPath);
+	                if (found.error) {
+	                  return { error: found.error };
+	                }
+	                const { msgHdr, folder } = found;
+	                const selectedIdentity = {};
+	                const identityResult = setComposeIdentity(selectedIdentity, from, folder.server);
+	                if (identityResult && identityResult.error) {
+	                  return identityResult;
+	                }
+	                if (skipReview) {
+	                  const error = getDirectSendIdentityError(selectedIdentity.identity);
+	                  if (error) {
+	                    return { error };
 	                  }
-	                  if (saveAsDraft && !isToolEnabled("saveDraft")) {
-	                    resolve({ error: "saveAsDraft requires the saveDraft tool to be enabled" });
-	                    return;
-	                  }
-	                  if (skipReview && isSkipReviewBlocked()) {
-	                    resolve({ error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review window instead." });
-	                    return;
-	                  }
-	                  const found = findMessage(messageId, folderPath);
-	                  if (found.error) {
-	                    resolve({ error: found.error });
-	                    return;
-	                  }
-	                  const { msgHdr, folder } = found;
-	                  const { descs: fileDescs } = filePathsToAttachDescs(attachments);
-	                  const msgURI = folder.getUriForMsg(msgHdr);
-	                  const compType = replyAll ? Ci.nsIMsgCompType.ReplyAll : Ci.nsIMsgCompType.Reply;
+	                }
+	                const msgURI = folder.getUriForMsg(msgHdr);
+	                const compType = replyAll ? Ci.nsIMsgCompType.ReplyAll : Ci.nsIMsgCompType.Reply;
 
+	                const directOriginal = skipReview ? await getDirectSendOriginal(msgHdr) : null;
+	                if (directOriginal?.error) return directOriginal;
+	                if (skipReview) {
+	                  // MIME reading can yield to preference changes. Recheck before allocation.
+	                  const error = getDirectSendIdentityError(selectedIdentity.identity);
+	                  if (error) return { error };
+	                }
+	                if (directOriginal && Date.now() >= directOriginal.deadline) return { error: DIRECT_SEND_ORIGINAL_ERROR };
+	                const { descs: fileDescs } = filePathsToAttachDescs(attachments);
+	                return await new Promise((resolve) => {
 	                  const msgComposeParams = Cc["@mozilla.org/messengercompose/composeparams;1"]
 	                    .createInstance(Ci.nsIMsgComposeParams);
+	                  msgComposeParams.identity = selectedIdentity.identity;
 
 	                  const composeFields = Cc["@mozilla.org/messengercompose/composefields;1"]
 	                    .createInstance(Ci.nsIMsgCompFields);
@@ -9161,15 +10669,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                  try {
 	                    msgComposeParams.origMsgHdr = msgHdr;
 	                  } catch {}
-
-	                  const identityResult = setComposeIdentity(msgComposeParams, from, folder.server);
-	                  if (identityResult && identityResult.error) {
-	                    resolve(identityResult);
-	                    return;
-	                  }
-	                  const shouldUseSignature = useSignature === undefined
-	                    ? true
-	                    : (useSignature === true || useSignature === 1 || useSignature === "true" || useSignature === "1");
 
 	                  // Resolve compose mode against caller intent + identity pref.
 	                  // The skipReview branch reads useHtml below to shape the body.
@@ -9186,95 +10685,82 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                  const reviewTo = to;
 	                  const reviewCc = cc;
 
-	                  if (skipReview || saveAsDraft) {
+	                  if (saveAsDraft) {
 	                    const allowEncrypted = isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES);
 	                    const { MsgHdrToMimeMessage } = ChromeUtils.importESModule(
 	                      "resource:///modules/gloda/MimeMessage.sys.mjs"
-                      );
-
-	                    MsgHdrToMimeMessage(msgHdr, null, (aMsgHdr, aMimeMsg) => {
+	                    );
+	                    MsgHdrToMimeMessage(msgHdr, null, (_msgHdr, mime) => {
 	                      try {
-	                        const originalBody = extractPlainTextBody(aMimeMsg);
-	                        if (!allowEncrypted && (!aMimeMsg || isEncryptedMimeMessage(aMimeMsg) || hasInlinePgpBodyArmor(aMimeMsg, originalBody))) {
-	                          resolve({ error: "Direct reply or automatic drafting of encrypted messages is blocked. Use skipReview: false and saveAsDraft: false to review in Thunderbird, or enable \"Allow MCP clients to read encrypted messages\" in the extension options." });
+	                        if (!getDirectQuoteContent(msgHdr, mime, allowEncrypted)) {
+	                          resolve({ error: "Automatic drafting of encrypted messages is blocked. Use skipReview: false and saveAsDraft: false to review in Thunderbird, or enable \"Allow MCP clients to read encrypted messages\" in the extension options." });
 	                          return;
 	                        }
-
-	                        if (saveAsDraft) {
-	                          openReplyWindow();
-	                          return;
-	                        }
-
-	                        if (replyAll) {
-	                          composeFields.to = to || msgHdr.author;
-	                          if (cc) {
-	                            composeFields.cc = cc;
-	                          } else {
-	                            const replyAllCc = getReplyAllCcRecipients(msgHdr, folder);
-	                            if (replyAllCc) composeFields.cc = replyAllCc;
-	                          }
-	                        } else {
-	                          composeFields.to = to || msgHdr.author;
-	                          if (cc) composeFields.cc = cc;
-	                        }
-
-	                        composeFields.bcc = bcc || "";
-
-	                        const origSubject = msgHdr.mime2DecodedSubject || msgHdr.subject || "";
-	                        composeFields.subject = /^re:/i.test(origSubject) ? origSubject : `Re: ${origSubject}`;
-	                        composeFields.references = `<${messageId}>`;
-	                        composeFields.setHeader("In-Reply-To", `<${messageId}>`);
-
-	                        const dateStr = msgHdr.date ? new Date(msgHdr.date / 1000).toLocaleString() : "";
-	                        const author = msgHdr.mime2DecodedAuthor || msgHdr.author || "";
-
-	                        // Direct send goes through nsIMsgSend, not nsIMsgCompose, so
-	                        // it still uses a hand-built quoted body and cannot place the
-	                        // identity signature according to reply preferences. The shape
-	                        // matches the resolved compose mode -- shipping an HTML envelope
-	                        // for a plain-format send would otherwise render as literal
-	                        // markup in the recipient's mail client.
-	                        if (replyUseHtml) {
-	                          const quotedLines = originalBody.split('\n').map(line =>
-	                            `&gt; ${escapeHtml(line)}`
-	                          ).join('<br>');
-	                          const quotedHtml = escapeHtml(originalBody).replace(/\n/g, '<br>');
-	                          const quoteBlock = isHtml
-	                            ? `<br><br>On ${dateStr}, ${escapeHtml(author)} wrote:<blockquote type="cite">${quotedHtml}</blockquote>`
-	                            : `<br><br>On ${dateStr}, ${escapeHtml(author)} wrote:<br>${quotedLines}`;
-	                          composeFields.body = `<html><head><meta charset="UTF-8"></head><body>${formatBodyHtml(body, isHtml)}${quoteBlock}</body></html>`;
-	                        } else {
-	                          const quotedLines = originalBody.split('\n').map(line => `> ${line}`).join('\n');
-	                          composeFields.body = `${body || ""}\n\nOn ${dateStr}, ${author} wrote:\n${quotedLines}`;
-	                        }
-
-                        if (shouldUseSignature && typeof buildBodyWithSignature === "function") {
-                          composeFields.body = buildBodyWithSignature(composeFields.body, msgComposeParams.identity, replyUseHtml, replyUseHtml, true);
-                        }
-
-                        sendMessageDirectly(composeFields, msgComposeParams.identity, fileDescs, msgURI, compType, Ci.nsIMsgCompDeliverMode.Now, replyUseHtml ? "text/html" : "text/plain").then(result => {
-	                          if (result.success) {
-	                            let repliedDisposition = null;
-	                            try {
-	                              repliedDisposition = Ci.nsIMsgFolder.nsMsgDispositionState_Replied;
-	                            } catch {}
-	                            markMessageDispositionState(msgHdr, repliedDisposition);
-
-	                            let msg = "Reply sent";
-	                            result.message = msg;
-	                          }
-	                          resolve(result);
-	                        }).catch(e => {
-	                          // The promise helpers above resolve rather than reject today, but
-	                          // nothing in their signature guarantees it and this promise has no
-	                          // timeout of its own -- an unhandled rejection would hang the request
-	                          // forever instead of failing it.
-	                          resolve({ error: e.toString() });
-	                        });
+	                        openReplyWindow();
 	                      } catch (e) {
 	                        resolve({ error: e.toString() });
 	                      }
 	                    }, true, { examineEncryptedParts: allowEncrypted });
+	                    return;
+	                  }
+
+	                  if (skipReview) {
+	                    const originalBody = directOriginal.quoted.body;
+	                    if (replyAll) {
+	                      composeFields.to = to || msgHdr.author;
+	                      if (cc) {
+	                        composeFields.cc = cc;
+	                      } else {
+	                        const replyAllCc = getReplyAllCcRecipients(msgHdr, folder);
+	                        if (replyAllCc) composeFields.cc = replyAllCc;
+	                      }
+	                    } else {
+	                      composeFields.to = to || msgHdr.author;
+	                      if (cc) composeFields.cc = cc;
+	                    }
+
+	                    composeFields.bcc = bcc || "";
+
+	                    // nsIMsgCompose.initialize sets the "Re:" subject from msgHdr.
+	                    composeFields.references = `<${messageId}>`;
+	                    composeFields.setHeader("In-Reply-To", `<${messageId}>`);
+
+	                    const dateStr = msgHdr.date ? new Date(msgHdr.date / 1000).toLocaleString() : "";
+	                    const author = msgHdr.mime2DecodedAuthor || msgHdr.author || "";
+
+	                    // Quoting and signature placement run in the compose window's
+	                    // editor, so direct send uses a hand-built quoted body. The shape
+	                    // matches the resolved compose mode -- shipping an HTML envelope
+	                    // for a plain-format send would otherwise render as literal
+	                    // markup in the recipient's mail client.
+	                    if (replyUseHtml) {
+	                      const quotedLines = originalBody.split('\n').map(line =>
+	                        `&gt; ${escapeHtml(line)}`
+	                      ).join('<br>');
+	                      const quotedHtml = escapeHtml(originalBody).replace(/\n/g, '<br>');
+	                      const quoteBlock = isHtml
+	                        ? `<br><br>On ${dateStr}, ${escapeHtml(author)} wrote:<blockquote type="cite">${quotedHtml}</blockquote>`
+	                        : `<br><br>On ${dateStr}, ${escapeHtml(author)} wrote:<br>${quotedLines}`;
+	                      composeFields.body = `<html><head><meta charset="UTF-8"></head><body>${formatBodyHtml(body, isHtml)}${quoteBlock}</body></html>`;
+	                    } else {
+	                      const quotedLines = originalBody.split('\n').map(line => `> ${line}`).join('\n');
+	                      composeFields.body = `${body || ""}\n\nOn ${dateStr}, ${author} wrote:\n${quotedLines}`;
+	                    }
+
+	                    // On success Thunderbird marks the original replied.
+	                    sendThroughCompose(msgComposeParams, fileDescs, replyUseHtml).then(result => {
+	                      if (result.success) {
+	                        let msg = "Reply sent";
+	                        result.message = msg;
+	                      }
+	                      resolve(result);
+	                    }).catch(e => {
+	                      // The promise helpers above resolve rather than reject today, but
+	                      // nothing in their signature guarantees it and this promise has no
+	                      // timeout of its own -- an unhandled rejection would hang the request
+	                      // forever instead of failing it.
+	                      resolve({ error: e.toString() });
+	                    });
 	                    return;
 	                  }
 
@@ -9315,10 +10801,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                    });
 	                  }
 
-	                } catch (e) {
-	                  resolve({ error: e.toString() });
-	                }
-	              });
+	                });
+	              } catch (e) {
+	                return { error: e.toString() };
+	              }
             }
             // END REPLY TOOL
 
@@ -9333,30 +10819,52 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * intro body is injected via NotifyComposeBodyReady, mirroring how
              * replyToMessage handles intro injection.
              *
-             * skipReview still uses direct send, so it keeps a manual forward
-             * block + auto-attaches originals from MsgHdrToMimeMessage + manually
-             * marks the original as forwarded after a successful send.
+             * skipReview sends through a windowless nsIMsgCompose, so it keeps a
+             * manual forward block and attaches originals from MsgHdrToMimeMessage.
+             * Thunderbird sets the subject, References and $Forwarded disposition.
              */
             // BEGIN FORWARD TOOL
-            function forwardMessage(messageId, folderPath, to, body, isHtml, cc, bcc, from, attachments, skipReview, useSignature) {
-              return new Promise((resolve) => {
-                try {
-                  if (skipReview && isSkipReviewBlocked()) {
-                    resolve({ error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review window instead." });
-                    return;
+            async function forwardMessage(messageId, folderPath, to, body, isHtml, cc, bcc, from, attachments, skipReview) {
+              try {
+                if (skipReview && isSkipReviewBlocked()) {
+                  return { error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review window instead." };
+                }
+                const found = findMessage(messageId, folderPath);
+                if (found.error) {
+                  return { error: found.error };
+                }
+                const { msgHdr, folder } = found;
+                const selectedIdentity = {};
+                const identityResult = setComposeIdentity(selectedIdentity, from, folder.server);
+                if (identityResult && identityResult.error) {
+                  return identityResult;
+                }
+                if (skipReview) {
+                  const error = getDirectSendIdentityError(selectedIdentity.identity);
+                  if (error) {
+                    return { error };
                   }
-                  const found = findMessage(messageId, folderPath);
-                  if (found.error) {
-                    resolve({ error: found.error });
-                    return;
-                  }
-                  const { msgHdr, folder } = found;
-                  const { descs: fileDescs } = filePathsToAttachDescs(attachments);
-                  const msgURI = folder.getUriForMsg(msgHdr);
-                  const compType = Ci.nsIMsgCompType.ForwardInline;
+                }
+                const msgURI = folder.getUriForMsg(msgHdr);
+                const compType = Ci.nsIMsgCompType.ForwardInline;
 
+                const directOriginal = skipReview ? await getDirectSendOriginal(msgHdr) : null;
+                if (directOriginal?.error) return directOriginal;
+                // Withheld clear-signed parts have no safe message-part URLs.
+                if (directOriginal?.quoted.raw && rawMessageHasForwardableParts(directOriginal.quoted.raw)) {
+                  return { error: `Direct forward of this signed message cannot include its attachments without review. ${DIRECT_SEND_REVIEW_INSTRUCTION}` };
+                }
+                if (skipReview) {
+                  // MIME reading can yield to preference changes. Recheck before allocation.
+                  const error = getDirectSendIdentityError(selectedIdentity.identity);
+                  if (error) return { error };
+                }
+                if (directOriginal && Date.now() >= directOriginal.deadline) return { error: DIRECT_SEND_ORIGINAL_ERROR };
+                const { descs: fileDescs } = filePathsToAttachDescs(attachments);
+                return await new Promise((resolve) => {
                   const msgComposeParams = Cc["@mozilla.org/messengercompose/composeparams;1"]
                     .createInstance(Ci.nsIMsgComposeParams);
+                  msgComposeParams.identity = selectedIdentity.identity;
 
                   const composeFields = Cc["@mozilla.org/messengercompose/composefields;1"]
                     .createInstance(Ci.nsIMsgCompFields);
@@ -9369,15 +10877,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     msgComposeParams.origMsgHdr = msgHdr;
                   } catch {}
 
-                  const identityResult = setComposeIdentity(msgComposeParams, from, folder.server);
-                  if (identityResult && identityResult.error) {
-                    resolve(identityResult);
-                    return;
-                  }
-                  const shouldUseSignature = useSignature === undefined
-                    ? true
-                    : (useSignature === true || useSignature === 1 || useSignature === "true" || useSignature === "1");
-
                   // ForwardInline only passes the format flag through when it is
                   // Default or OppositeOfDefault -- HTML/PlainText are ignored and
                   // the identity's compose pref always wins. resolveComposeFormat
@@ -9389,100 +10888,93 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                   msgComposeParams.format = fwdFormat;
 
                   if (skipReview) {
-                    const allowEncrypted = isPrivacyOptInEnabled(PREF_ALLOW_ENCRYPTED_MESSAGES);
-                    const { MsgHdrToMimeMessage } = ChromeUtils.importESModule(
-                      "resource:///modules/gloda/MimeMessage.sys.mjs"
-                    );
+                    const { mime: aMimeMsg, quoted } = directOriginal;
+                    const originalBody = quoted.body;
 
-                    MsgHdrToMimeMessage(msgHdr, null, (aMsgHdr, aMimeMsg) => {
-                      try {
-                        const originalBody = extractPlainTextBody(aMimeMsg);
-                        if (!allowEncrypted && (!aMimeMsg || isEncryptedMimeMessage(aMimeMsg) || hasInlinePgpBodyArmor(aMimeMsg, originalBody))) {
-                          resolve({ error: "Direct reply/forward of encrypted messages is blocked. Use skipReview: false to review in Thunderbird, or enable \"Allow MCP clients to read encrypted messages\" in the extension options." });
+                    composeFields.to = to;
+                    composeFields.cc = cc || "";
+                    composeFields.bcc = bcc || "";
+
+                    // nsIMsgCompose.initialize sets the "Fwd:" subject and References from msgHdr.
+                    const origSubject = msgHdr.mime2DecodedSubject || msgHdr.subject || "";
+
+                    const dateStr = msgHdr.date ? new Date(msgHdr.date / 1000).toLocaleString() : "";
+                    const fwdAuthor = msgHdr.mime2DecodedAuthor || msgHdr.author || "";
+                    const fwdRecipients = msgHdr.mime2DecodedRecipients || msgHdr.recipients || "";
+
+                    // Forward body population runs in the compose window, so
+                    // direct send hand-builds the forward block. The shape matches the
+                    // resolved compose mode -- shipping an HTML envelope for a
+                    // plain-format send would render as literal markup in the
+                    // recipient's mail client.
+                    if (fwdUseHtml) {
+                      const fwdHeaderHtml =
+                        `-------- Forwarded Message --------<br>` +
+                        `Subject: ${escapeHtml(origSubject)}<br>` +
+                        `Date: ${dateStr}<br>` +
+                        `From: ${escapeHtml(fwdAuthor)}<br>` +
+                        `To: ${escapeHtml(fwdRecipients)}<br><br>`;
+                      const quotedHtml = escapeHtml(originalBody).replace(/\n/g, '<br>');
+                      const quotedLinesHtml = originalBody.split('\n').map(line =>
+                        `&gt; ${escapeHtml(line)}`
+                      ).join('<br>');
+                      const forwardBlock = isHtml
+                        ? `<blockquote type="cite">${fwdHeaderHtml}${quotedHtml}</blockquote>`
+                        : `${fwdHeaderHtml}${quotedLinesHtml}`;
+                      const introHtml = body ? formatBodyHtml(body, isHtml) + '<br><br>' : "";
+                      composeFields.body = `<html><head><meta charset="UTF-8"></head><body>${introHtml}${forwardBlock}</body></html>`;
+                    } else {
+                      const fwdHeader =
+                        `-------- Forwarded Message --------\n` +
+                        `Subject: ${origSubject}\n` +
+                        `Date: ${dateStr}\n` +
+                        `From: ${fwdAuthor}\n` +
+                        `To: ${fwdRecipients}\n\n`;
+                      composeFields.body = `${body ? body + '\n\n' : ''}${fwdHeader}${originalBody}`;
+                    }
+
+                    // Original attachments must be stored in the message and pass
+                    // the same URL policy used when reading attachments.
+                    if (aMimeMsg && aMimeMsg.allUserAttachments) {
+                      for (const att of aMimeMsg.allUserAttachments) {
+                        if (isExternalAttachment(att)) {
+                          resolve({ error: "Direct forward cannot include an external attachment link, because its content is not stored in the message. Use skipReview: false to review in Thunderbird." });
                           return;
                         }
-
-                        composeFields.to = to;
-                        composeFields.cc = cc || "";
-                        composeFields.bcc = bcc || "";
-
-                        const origSubject = msgHdr.mime2DecodedSubject || msgHdr.subject || "";
-                        composeFields.subject = /^fwd:/i.test(origSubject) ? origSubject : `Fwd: ${origSubject}`;
-
-                        const dateStr = msgHdr.date ? new Date(msgHdr.date / 1000).toLocaleString() : "";
-                        const fwdAuthor = msgHdr.mime2DecodedAuthor || msgHdr.author || "";
-                        const fwdRecipients = msgHdr.mime2DecodedRecipients || msgHdr.recipients || "";
-
-                        // Direct send goes through nsIMsgSend, not nsIMsgCompose,
-                        // so we hand-build the forward block. The shape matches the
-                        // resolved compose mode -- shipping an HTML envelope for a
-                        // plain-format send would render as literal markup in the
-                        // recipient's mail client.
-                        if (fwdUseHtml) {
-                          const fwdHeaderHtml =
-                            `-------- Forwarded Message --------<br>` +
-                            `Subject: ${escapeHtml(origSubject)}<br>` +
-                            `Date: ${dateStr}<br>` +
-                            `From: ${escapeHtml(fwdAuthor)}<br>` +
-                            `To: ${escapeHtml(fwdRecipients)}<br><br>`;
-                          const quotedHtml = escapeHtml(originalBody).replace(/\n/g, '<br>');
-                          const quotedLinesHtml = originalBody.split('\n').map(line =>
-                            `&gt; ${escapeHtml(line)}`
-                          ).join('<br>');
-                          const forwardBlock = isHtml
-                            ? `<blockquote type="cite">${fwdHeaderHtml}${quotedHtml}</blockquote>`
-                            : `${fwdHeaderHtml}${quotedLinesHtml}`;
-                          const introHtml = body ? formatBodyHtml(body, isHtml) + '<br><br>' : "";
-                          composeFields.body = `<html><head><meta charset="UTF-8"></head><body>${introHtml}${forwardBlock}</body></html>`;
-                        } else {
-                          const fwdHeader =
-                            `-------- Forwarded Message --------\n` +
-                            `Subject: ${origSubject}\n` +
-                            `Date: ${dateStr}\n` +
-                            `From: ${fwdAuthor}\n` +
-                            `To: ${fwdRecipients}\n\n`;
-                          composeFields.body = `${body ? body + '\n\n' : ''}${fwdHeader}${originalBody}`;
+                        const fetchRefusal = getSystemPrincipalFetchRefusal(att?.url);
+                        if (fetchRefusal) {
+                          resolve({ error: `Direct forward cannot include this attachment: ${fetchRefusal}. Use skipReview: false to review in Thunderbird.` });
+                          return;
                         }
-
-                        const origDescs = [];
-                        if (aMimeMsg && aMimeMsg.allUserAttachments) {
-                          for (const att of aMimeMsg.allUserAttachments) {
-                            try {
-                              origDescs.push({ url: att.url, name: att.name, contentType: att.contentType });
-                            } catch {
-                              // Skip unreadable original attachments
-                            }
-                          }
-                        }
-                        const allDescs = [...origDescs, ...fileDescs];
-
-                        if (shouldUseSignature && typeof buildBodyWithSignature === "function") {
-                          composeFields.body = buildBodyWithSignature(composeFields.body, msgComposeParams.identity, fwdUseHtml, fwdUseHtml, true);
-                        }
-
-                        sendMessageDirectly(composeFields, msgComposeParams.identity, allDescs, msgURI, compType, Ci.nsIMsgCompDeliverMode.Now, fwdUseHtml ? "text/html" : "text/plain").then(result => {
-                          if (result.success) {
-                            let forwardedDisposition = null;
-                            try {
-                              forwardedDisposition = Ci.nsIMsgFolder.nsMsgDispositionState_Forwarded;
-                            } catch {}
-                            markMessageDispositionState(msgHdr, forwardedDisposition);
-
-                            let msg = `Forward sent with ${allDescs.length} attachment(s)`;
-                            result.message = msg;
-                          }
-                          resolve(result);
-                        }).catch(e => {
-                          // The promise helpers above resolve rather than reject today, but
-                          // nothing in their signature guarantees it and this promise has no
-                          // timeout of its own -- an unhandled rejection would hang the request
-                          // forever instead of failing it.
-                          resolve({ error: e.toString() });
-                        });
-                      } catch (e) {
-                        resolve({ error: e.toString() });
                       }
-                    }, true, { examineEncryptedParts: allowEncrypted });
+                    }
+
+                    const origDescs = [];
+                    if (aMimeMsg && aMimeMsg.allUserAttachments) {
+                      for (const att of aMimeMsg.allUserAttachments) {
+                        try {
+                          origDescs.push({ url: att.url, name: att.name, contentType: att.contentType });
+                        } catch {
+                          // Skip unreadable original attachments
+                        }
+                      }
+                    }
+                    const allDescs = [...origDescs, ...fileDescs];
+
+                    // On success Thunderbird marks the original forwarded.
+                    sendThroughCompose(msgComposeParams, allDescs, fwdUseHtml).then(result => {
+                      if (result.success) {
+                        let msg = `Forward sent with ${allDescs.length} attachment(s)`;
+                        result.message = msg;
+                      }
+                      resolve(result);
+                    }).catch(e => {
+                      // The promise helpers above resolve rather than reject today, but
+                      // nothing in their signature guarantees it and this promise has no
+                      // timeout of its own -- an unhandled rejection would hang the request
+                      // forever instead of failing it.
+                      resolve({ error: e.toString() });
+                    });
                     return;
                   }
 
@@ -9521,10 +11013,10 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                     // forever instead of failing it.
                     resolve({ error: e.toString() });
                   });
-                } catch (e) {
-                  resolve({ error: e.toString() });
-                }
-              });
+                });
+              } catch (e) {
+                return { error: e.toString() };
+              }
             }
 
             // END OUTBOUND MAIL TOOLS
@@ -11091,28 +12583,59 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
             // END MCP HTTP HANDLER
 
-            // Try the default port first, then fall back to nearby ports
+            // Probe each successful bind before publishing it. If every probe
+            // rejects its port, repeat normal binding without the probe, starting
+            // at the first port that bound. Only actual bind failures can exhaust
+            // this fallback; uncertain ownership must not prevent startup.
             let boundPort = null;
+            let firstBoundPort = null;
+            let lastBindError = null;
+            const lastPort = MCP_DEFAULT_PORT + MCP_MAX_PORT_ATTEMPTS - 1;
             const listenAll = isListenAllEnabled();
-            for (let attempt = 0; attempt < MCP_MAX_PORT_ATTEMPTS; attempt++) {
-              const tryPort = MCP_DEFAULT_PORT + attempt;
-              try {
-                if (listenAll) {
-                  server.startAll(tryPort);
-                } else {
-                  server.start(tryPort);
+            for (let pass = 0; pass < 2 && boundPort === null; pass++) {
+              if (pass === 1) {
+                if (firstBoundPort === null) break;
+                console.warn("thunderbird-mcp: could not confirm a listener; starting with normal port fallback");
+              }
+              for (let tryPort = pass === 0 ? MCP_DEFAULT_PORT : firstBoundPort; tryPort <= lastPort; tryPort++) {
+                if (startup.cancelled) throw new Error(SERVER_START_CANCELLED);
+                try {
+                  if (listenAll) server.startAll(tryPort);
+                  else server.start(tryPort);
+                } catch (portErr) {
+                  lastBindError = portErr;
+                  if (tryPort < lastPort) console.warn(`Port ${tryPort} in use, trying ${tryPort + 1}...`);
+                  continue;
                 }
+                startedServer = server;
                 boundPort = tryPort;
-                break;
-              } catch (portErr) {
-                if (attempt === MCP_MAX_PORT_ATTEMPTS - 1) {
-                  throw new Error(`Could not bind to any port in range ${MCP_DEFAULT_PORT}-${tryPort}: ${portErr}`, { cause: portErr });
+                firstBoundPort ??= tryPort;
+                if (pass === 1) break;
+                let ownership = "inconclusive";
+                try {
+                  ownership = await probeListenerOwnership({ server, port: tryPort, NetUtil, generateNonce: generateAuthToken, startup });
+                } catch { /* A probe failure is never a bind failure. */ }
+                if (startup.cancelled) throw new Error(SERVER_START_CANCELLED);
+                if (ownership !== "foreign") {
+                  if (ownership === "inconclusive") console.warn(`thunderbird-mcp: listener check inconclusive on port ${tryPort}; keeping the port`);
+                  break;
                 }
-                console.warn(`Port ${tryPort} in use, trying ${tryPort + 1}...`);
+                console.warn(`thunderbird-mcp: port ${tryPort} is answered by another listener; trying another port`);
+                try {
+                  await server.stop();
+                } catch {
+                  console.warn(`thunderbird-mcp: could not stop the listener on port ${tryPort}; keeping the port`);
+                  break;
+                }
+                startedServer = null;
+                boundPort = null;
               }
             }
+            if (startup.cancelled) throw new Error(SERVER_START_CANCELLED);
+            if (boundPort === null) {
+              throw new Error(`Could not bind to any port in range ${MCP_DEFAULT_PORT}-${lastPort}: ${lastBindError}`, { cause: lastBindError });
+            }
 
-            startedServer = server;
             // Write the connection file fresh on initial start so the secure
             // create path (0600 perms, directory checks) always runs. The
             // refresh timer self-heals it afterward via ensureConnectionInfo
@@ -11129,10 +12652,12 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             return { success: true, port: boundPort };
           } catch (e) {
             console.error("Failed to start MCP server:", e);
-            stopConnectionInfoRefreshTimer();
             // Clean up before yielding: a reload may install a new connection
             // file while this listener is still draining.
-            removeConnectionInfo();
+            if (globalThis.__tbMcpStartup === startup) {
+              stopConnectionInfoRefreshTimer();
+              removeConnectionInfo();
+            }
             // Keep this attempt cached until the listener has finished stopping,
             // so concurrent starts cannot rebind during failure cleanup.
             if (startedServer) {
@@ -11156,6 +12681,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
             throw e;
           } finally {
+            if (globalThis.__tbMcpStartup === startup) globalThis.__tbMcpStartup = null;
             // The IIFE can fail synchronously before the assignment above.
             // Evict failures/rejections after settlement without clearing a
             // newer attempt installed by a restart or extension reload.
@@ -11471,6 +12997,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
           const previousRestart = globalThis.__tbMcpRestartPromise;
           const restartPromise = (async () => {
             try { await previousRestart; } catch { /* previous restart failed */ }
+            if (serverLifecycle.shutdown) return { success: false, error: SERVER_START_CANCELLED };
             console.log(`[MCP] setListenAll called with: ${listenAll}`);
             // A failed start may still be stopping its listener. Follow any
             // newer attempt another caller installs while we are waiting.
@@ -11480,6 +13007,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               if (startPromise) {
                 try { await startPromise; } catch { /* startup failed */ }
               }
+              if (serverLifecycle.shutdown) return { success: false, error: SERVER_START_CANCELLED };
             } while (globalThis.__tbMcpStartPromise &&
                      globalThis.__tbMcpStartPromise !== startPromise);
             if (listenAll) {
@@ -11502,6 +13030,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 });
               } catch { /* ignore */ }
             }
+            if (serverLifecycle.shutdown) return { success: false, error: SERVER_START_CANCELLED };
             // Only release the startup attempt this operation waited for.
             if (globalThis.__tbMcpStartPromise === startPromise) {
               globalThis.__tbMcpStartPromise = null;
@@ -11532,6 +13061,15 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
       this._addonManager = null;
     }
     // END UNINSTALL LISTENER REMOVAL
+    // BEGIN SERVER SHUTDOWN
+    if (this._serverLifecycle) this._serverLifecycle.shutdown = true;
+    // A startup probe yields before publishing the running server. Cancel it
+    // so its continuation stops its listener instead of publishing after unload.
+    if (globalThis.__tbMcpStartup) {
+      globalThis.__tbMcpStartup.cancelled = true;
+      globalThis.__tbMcpStartup.cancelProbe?.();
+      globalThis.__tbMcpStartup = null;
+    }
     // Stop the HTTP server so the port is released
     if (globalThis.__tbMcpServer) {
       try { globalThis.__tbMcpServer.stop(() => {}); } catch { /* ignore */ }
@@ -11540,6 +13078,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
     stopConnectionInfoRefreshTimer();
     // Clear the start promise so a fresh start can occur on reload
     globalThis.__tbMcpStartPromise = null;
+    // END SERVER SHUTDOWN
 
     // Always clean up the connection info file so stale tokens don't linger
     // (Inlined because getAPI() helpers are not in scope in onShutdown().)
