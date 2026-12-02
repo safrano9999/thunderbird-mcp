@@ -390,7 +390,9 @@ describe("post-bind listener ownership", () => {
       assert.deepEqual(state.servers[0].bindModes, Array(2).fill(listenAll ? "listenAll" : "loopback"));
       assert.equal(state.servers[0].stops, 1);
       assert.deepEqual(state.connectionWrites.map(info => info.port), [8766]);
-      assert.deepEqual([...state.servers[0].handlers.keys()], ["/"]);
+      assert.deepEqual([...state.servers[0].handlers.keys()], state.handlerError
+        ? ["/"]
+        : ["/api", "/api/", "/api/scan", "/api/scan/status", "/"]);
       assert.notEqual(state.channels[0].url.pathname, state.channels[1].url.pathname);
     });
   }
@@ -616,7 +618,9 @@ describe("post-bind listener ownership", () => {
       assert.deepEqual(state.servers[0].binds, [8765]);
       assert.equal(state.servers[0].stops, 0);
       assert.equal(state.connection.port, 8765);
-      assert.deepEqual([...state.servers[0].handlers.keys()], ["/"]);
+      assert.deepEqual([...state.servers[0].handlers.keys()], state.handlerError
+        ? ["/"]
+        : ["/api", "/api/", "/api/scan", "/api/scan/status", "/"]);
       assert.ok(state.logs.some(args => String(args[0]).includes("inconclusive")));
       assert.equal(state.activityObservers.size, 0);
     });
@@ -755,7 +759,7 @@ describe("post-bind listener ownership", () => {
     assert.equal((await api.getServerInfo()).running, false);
     state.channels[0].respond();
     assert.equal((await api.getServerInfo()).running, false);
-    assert.deepEqual([...state.servers[0].handlers.keys()], ["/"]);
+    assert.deepEqual([...state.servers[0].handlers.keys()], ["/api", "/api/", "/api/scan", "/api/scan/status", "/"]);
   });
 
   it("does not rebind after shutdown while a foreign listener is stopping", async () => {

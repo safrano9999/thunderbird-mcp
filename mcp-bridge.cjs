@@ -1379,7 +1379,18 @@ async function handleMessage(line) {
       return { jsonrpc: '2.0', id: message.id, result: { prompts: [] } };
   }
 
-  return forwardToThunderbird(message);
+  if (inlineOnlyAttachmentsEnabled() && message.method === 'tools/call'
+      && INLINE_ONLY_ATTACHMENT_TOOLS.has(message.params?.name)) {
+    try {
+      validateBase64Attachments(message.params.arguments);
+    } catch (e) {
+      return { jsonrpc: '2.0', id: message.id, error: { code: -32602, message: e.message } };
+    }
+  }
+
+  const response = await forwardToThunderbird(message);
+  return inlineOnlyAttachmentsEnabled() && message.method === 'tools/list'
+    ? describeBase64Attachments(response) : response;
 }
 
 // BEGIN BRIDGE HTTP REQUEST HELPERS

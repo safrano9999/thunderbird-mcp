@@ -20,6 +20,7 @@
   },
   "files": [
     "mcp-bridge.cjs",
+    "rest-bridge.cjs",
     "extension/",
     "scripts/",
     "README.md",

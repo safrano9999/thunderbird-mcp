@@ -1291,6 +1291,7 @@ const PREF_LISTEN_ALL = "extensions.thunderbird-mcp.listenAll";
 const PREF_ALLOW_ENCRYPTED_MESSAGES = "extensions.thunderbird-mcp.allowEncryptedMessages";
 const PREF_ALLOW_ALL_CALENDARS = "extensions.thunderbird-mcp.allowAllCalendars";
 const PREF_ALLOW_ALL_ADDRESS_BOOKS = "extensions.thunderbird-mcp.allowAllAddressBooks";
+const PREF_SCAN_STATUS = "extensions.thunderbird-mcp.scanStatus";
 const AUTH_TOKEN_PATTERN = /^[0-9a-f]{64}$/;
 // Valid group and CRUD values for tool metadata validation
 const VALID_GROUPS = ["messages", "folders", "contacts", "calendar", "filters", "system"];
@@ -3275,6 +3276,205 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
               const stream = request.bodyInputStream;
               return NetUtil.readInputStreamToString(stream, stream.available(), { charset: "UTF-8" });
             }
+
+            // BEGIN NATIVE MAIL SCAN API
+            // The REST bridge uses this API for VMAP provider initialization. The
+            // timestamp records when Thunderbird actually dispatched native
+            // get-new-messages calls; it is deliberately separate from the newest
+            // message date returned by the MCP search tools.
+            const SCAN_TIMEOUT_MS = 120000;
+            let scanStatus = readScanStatusPreference();
+            if (scanStatus.status === "running") {
+              // A Thunderbird restart cannot leave a native scan lock held.
+              scanStatus = { ...scanStatus, status: "idle", runId: null,
+                error: "Previous scan was interrupted by a Thunderbird restart." };
+              writeScanStatusPreference(scanStatus);
+            }
+
+            function scanNow() {
+              return new Date().toISOString();
+            }
+
+            function scanRunId() {
+              return `${Date.now().toString(36)}-${generateAuthToken().slice(0, 12)}`;
+            }
+
+            function sanitizeScanError(error) {
+              const text = String(error || "Unknown scan error").replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+              return text.slice(0, 500) || "Unknown scan error";
+            }
+
+            function readScanStatusPreference() {
+              const fallback = {
+                status: "idle", runId: null, requestedAt: null, startedAt: null,
+                lastScanAt: null, lastCompletedAt: null, sendUnsent: false,
+                accounts: [], error: null,
+              };
+              try {
+                const raw = Services.prefs.getStringPref(PREF_SCAN_STATUS, "");
+                if (!raw) return fallback;
+                const parsed = JSON.parse(raw);
+                if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fallback;
+                return { ...fallback, ...parsed, accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [] };
+              } catch {
+                return fallback;
+              }
+            }
+
+            function writeScanStatusPreference(value) {
+              const safe = {
+                status: value.status,
+                runId: value.runId || null,
+                requestedAt: value.requestedAt || null,
+                startedAt: value.startedAt || null,
+                lastScanAt: value.lastScanAt || null,
+                lastCompletedAt: value.lastCompletedAt || null,
+                sendUnsent: value.sendUnsent === true,
+                accounts: Array.isArray(value.accounts) ? value.accounts.map(account => ({
+                  id: String(account.id || ""),
+                  name: String(account.name || ""),
+                  type: String(account.type || ""),
+                  status: String(account.status || "unknown"),
+                  startedAt: account.startedAt || null,
+                  finishedAt: account.finishedAt || null,
+                  error: account.error ? sanitizeScanError(account.error) : null,
+                })) : [],
+                error: value.error ? sanitizeScanError(value.error) : null,
+              };
+              scanStatus = safe;
+              try {
+                Services.prefs.setStringPref(PREF_SCAN_STATUS, JSON.stringify(safe));
+              } catch (error) {
+                console.warn("thunderbird-mcp: could not persist scan status:", error);
+              }
+              return safe;
+            }
+
+            function resolveScanAccounts(accountIds) {
+              const accounts = getAccessibleAccounts();
+              if (accountIds === undefined || accountIds === null) return accounts;
+              if (!Array.isArray(accountIds) || accountIds.some(id => typeof id !== "string" || !id.trim())) {
+                throw new Error("accountIds must be an array of non-empty account IDs");
+              }
+              const wanted = [...new Set(accountIds.map(id => id.trim()))];
+              const selected = wanted.map(id => accounts.find(account => account.key === id));
+              const missing = wanted.filter((id, index) => !selected[index]);
+              if (missing.length) throw new Error(`Account not found or not accessible: ${missing.join(", ")}`);
+              return selected;
+            }
+
+            function scanAccount(account, startedAt) {
+              const server = account.incomingServer;
+              const result = {
+                id: account.key,
+                name: server?.prettyName || account.key,
+                type: server?.type || "unknown",
+                status: "pending",
+                startedAt,
+                finishedAt: null,
+                error: null,
+              };
+              return new Promise(resolve => {
+                let settled = false;
+                let timeoutTimer = null;
+                const finish = (status, error = null) => {
+                  if (settled) return;
+                  settled = true;
+                  try { timeoutTimer?.cancel(); } catch {}
+                  result.status = status;
+                  result.finishedAt = scanNow();
+                  result.error = error ? sanitizeScanError(error) : null;
+                  resolve(result);
+                };
+                try {
+                  if (!server || !server.protocolInfo?.canGetMessages) {
+                    finish("skipped", "This account does not support receiving messages.");
+                    return;
+                  }
+                  if (server.passwordPromptRequired) {
+                    finish("skipped", "Thunderbird requires the account password before scanning.");
+                    return;
+                  }
+                  if (server.serverBusy) {
+                    finish("busy", "Thunderbird is already scanning this account.");
+                    return;
+                  }
+                  let MailUtils;
+                  try {
+                    ({ MailUtils } = ChromeUtils.importESModule("resource:///modules/MailUtils.sys.mjs"));
+                  } catch {
+                    ({ MailUtils } = ChromeUtils.import("resource:///modules/MailUtils.jsm"));
+                  }
+                  const folder = MailUtils.getInboxFolder(server) || server.rootFolder;
+                  if (!folder) {
+                    finish("skipped", "No inbox folder is available for this account.");
+                    return;
+                  }
+                  const listener = {
+                    QueryInterface: ChromeUtils.generateQI(["nsIUrlListener"]),
+                    OnStartRunningUrl() {},
+                    OnStopRunningUrl(_url, exitCode) {
+                      finish(Components.isSuccessCode(exitCode) ? "complete" : "error",
+                        Components.isSuccessCode(exitCode) ? null : `Native scan failed (0x${(exitCode >>> 0).toString(16)})`);
+                    },
+                  };
+                  server.getNewMessages(folder, true, listener);
+                  result.status = "running";
+                  timeoutTimer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+                  timeoutTimer.initWithCallback(
+                    () => finish("timeout", "Native scan did not report completion within 120 seconds."),
+                    SCAN_TIMEOUT_MS,
+                    Ci.nsITimer.TYPE_ONE_SHOT,
+                  );
+                } catch (error) {
+                  finish("error", error);
+                }
+              });
+            }
+
+            async function runNativeScan(accounts, state) {
+              const results = await Promise.all(accounts.map(account => scanAccount(account, state.startedAt)));
+              const completed = results.every(account => ["complete", "skipped", "busy"].includes(account.status));
+              const next = {
+                ...state,
+                status: completed ? "complete" : "error",
+                accounts: results,
+                lastCompletedAt: scanNow(),
+                error: completed ? null : "One or more account scans failed.",
+              };
+              if (state.sendUnsent === true) {
+                try {
+                  const window = Services.wm.getMostRecentWindow("mail:3pane");
+                  window?.goDoCommand?.("cmd_sendUnsentMsgs");
+                } catch (error) {
+                  next.status = "error";
+                  next.error = `Scan completed, but sending unsent messages failed: ${sanitizeScanError(error)}`;
+                }
+              }
+              writeScanStatusPreference(next);
+              return next;
+            }
+
+            function startNativeScan(request) {
+              if (scanStatus.status === "running") return { conflict: true, state: scanStatus };
+              const accounts = resolveScanAccounts(request?.accountIds);
+              const requestedAt = scanNow();
+              const state = writeScanStatusPreference({
+                status: "running", runId: scanRunId(), requestedAt, startedAt: requestedAt,
+                lastScanAt: requestedAt, lastCompletedAt: scanStatus.lastCompletedAt,
+                sendUnsent: request?.sendUnsent === true,
+                accounts: accounts.map(account => ({
+                  id: account.key, name: account.incomingServer?.prettyName || account.key,
+                  type: account.incomingServer?.type || "unknown", status: "pending",
+                  startedAt: requestedAt, finishedAt: null, error: null,
+                })), error: null,
+              });
+              runNativeScan(accounts, state).catch(error => writeScanStatusPreference({
+                ...state, status: "error", lastCompletedAt: scanNow(), error,
+              }));
+              return { conflict: false, state };
+            }
+            // END NATIVE MAIL SCAN API
 
             // BEGIN SEARCH RESULT HELPERS
             /**
@@ -5534,6 +5734,30 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 console.warn("thunderbird-mcp: could not read identity signature", error);
               }
               return null;
+            }
+
+            /**
+             * Removes Thunderbird's native signature from a review compose when
+             * the caller explicitly opts out. Native signatures are marked with
+             * the moz-signature class in HTML and plaintext editor documents.
+             */
+            function normalizeComposeSignature(composeWin, useSignature) {
+              if (useSignature !== false || !composeWin) return;
+              const browser = typeof composeWin.getBrowser === "function" ? composeWin.getBrowser() : null;
+              const editorDoc = browser?.contentDocument;
+              if (!editorDoc || typeof editorDoc.querySelectorAll !== "function") return;
+
+              let removed = false;
+              for (const node of editorDoc.querySelectorAll(".moz-signature")) {
+                try {
+                  node.remove();
+                  removed = true;
+                } catch {
+                  // A stale editor node should not make a compose request fail.
+                }
+              }
+              if (removed && composeWin.gMsgCompose) composeWin.gMsgCompose.bodyModified = true;
+              if (removed && "gContentChanged" in composeWin) composeWin.gContentChanged = true;
             }
 
             /**
@@ -10337,6 +10561,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 const selectedIdentity = {};
                 const identityResult = setComposeIdentity(selectedIdentity, from, null);
                 if (identityResult && identityResult.error) return identityResult;
+                const shouldUseSignature = useSignature === undefined
+                  ? includeSignature !== false
+                  : (useSignature === true || useSignature === 1 || useSignature === "true" || useSignature === "1");
                 if (skipReview) {
                   const error = getDirectSendIdentityError(selectedIdentity.identity);
                   if (error) return { error };
@@ -10438,14 +10665,6 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             }
 
             // BEGIN DRAFT HELPERS
-            function resolveSignaturePreference(useSignature, includeSignature, defaultValue = true) {
-              const value = useSignature !== undefined ? useSignature : includeSignature;
-              if (value === undefined || value === null) return defaultValue;
-              if (value === true || value === 1 || value === "true" || value === "1") return true;
-              if (value === false || value === 0 || value === "false" || value === "0") return false;
-              return defaultValue;
-            }
-
             function getIdentityDraftFolderURI(identity) {
               // ESR 128 uses draftFolder; newer Thunderbird uses draftsFolderURI.
               for (const prop of ["draftsFolderURI", "draftFolder"]) {
@@ -10548,7 +10767,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 
                 const identityResult = setComposeIdentity(msgComposeParams, from, null);
                 if (identityResult && identityResult.error) return identityResult;
-                const shouldUseSignature = resolveSignaturePreference(useSignature, includeSignature, !msgToReplace);
+                const shouldUseSignature = useSignature === undefined
+                  ? (includeSignature === undefined ? !msgToReplace : includeSignature !== false)
+                  : (useSignature === true || useSignature === 1 || useSignature === "true" || useSignature === "1");
 
                 if (msgToReplace) {
                   const draftURI = getIdentityDraftFolderURI(msgComposeParams.identity);
@@ -10615,7 +10836,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * to Drafts and closes the window instead of leaving it open.
              */
 	            // BEGIN REPLY TOOL
-	            async function replyToMessage(messageId, folderPath, body, replyAll, isHtml, to, cc, bcc, from, attachments, skipReview, saveAsDraft) {
+	            async function replyToMessage(messageId, folderPath, body, replyAll, isHtml, to, cc, bcc, from, attachments, skipReview, saveAsDraft, useSignature) {
 	              try {
 	                if (skipReview && saveAsDraft) {
 	                  return { error: "saveAsDraft cannot be combined with skipReview" };
@@ -10636,6 +10857,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
 	                if (identityResult && identityResult.error) {
 	                  return identityResult;
 	                }
+	                const shouldUseSignature = useSignature === undefined
+	                  ? true
+	                  : (useSignature === true || useSignature === 1 || useSignature === "true" || useSignature === "1");
 	                if (skipReview) {
 	                  const error = getDirectSendIdentityError(selectedIdentity.identity);
 	                  if (error) {
@@ -10824,7 +11048,7 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
              * Thunderbird sets the subject, References and $Forwarded disposition.
              */
             // BEGIN FORWARD TOOL
-            async function forwardMessage(messageId, folderPath, to, body, isHtml, cc, bcc, from, attachments, skipReview) {
+            async function forwardMessage(messageId, folderPath, to, body, isHtml, cc, bcc, from, attachments, skipReview, useSignature) {
               try {
                 if (skipReview && isSkipReviewBlocked()) {
                   return { error: "User preference blocks skipReview. Retry with skipReview: false (or omitted) to open the review window instead." };
@@ -10839,6 +11063,9 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
                 if (identityResult && identityResult.error) {
                   return identityResult;
                 }
+                const shouldUseSignature = useSignature === undefined
+                  ? true
+                  : (useSignature === true || useSignature === 1 || useSignature === "true" || useSignature === "1");
                 if (skipReview) {
                   const error = getDirectSendIdentityError(selectedIdentity.identity);
                   if (error) {
@@ -12396,6 +12623,82 @@ var mcpServer = class extends ExtensionCommon.ExtensionAPI {
             // END TOOL DISPATCH
 
             const server = new HttpServer();
+
+            // BEGIN INTERNAL REST API
+            function writeApiResponse(res, status, body, extraHeaders = {}) {
+              res.setStatusLine("1.1", status, status === 200 ? "OK" : "API response");
+              res.setHeader("Content-Type", "application/json; charset=utf-8", false);
+              res.setHeader("Cache-Control", "no-store", false);
+              for (const [name, value] of Object.entries(extraHeaders)) res.setHeader(name, value, false);
+              res.write(JSON.stringify(body));
+              res.finish();
+            }
+
+            function authorizedApiRequest(req) {
+              let supplied = "";
+              try { supplied = req.getHeader("Authorization") || ""; } catch {}
+              return timingSafeEqual(supplied, `Bearer ${authToken}`);
+            }
+
+            function handleInternalApi(req, res) {
+              res.processAsync();
+              if (!authorizedApiRequest(req)) {
+                writeApiResponse(res, 403, { error: "Invalid or missing auth token" }, { "WWW-Authenticate": "Bearer" });
+                return;
+              }
+              const path = req.path || "/api";
+              if (path === "/api" || path === "/api/") {
+                writeApiResponse(res, 200, {
+                  service: "thunderbird-mcp",
+                  endpoints: ["/api/scan", "/api/scan/status"],
+                  status: scanStatus,
+                });
+                return;
+              }
+              if (path === "/api/scan/status" && req.method === "GET") {
+                writeApiResponse(res, 200, scanStatus);
+                return;
+              }
+              if (path !== "/api/scan" || req.method !== "POST") {
+                writeApiResponse(res, 405, { error: "Method not allowed" }, { Allow: "GET, POST" });
+                return;
+              }
+              let request = {};
+              try {
+                const length = parseInt(req.getHeader("Content-Length"), 10) || 0;
+                if (length > 1024 * 1024) {
+                  writeApiResponse(res, 413, { error: "Request body too large" });
+                  return;
+                }
+                const body = readRequestBody(req);
+                if (body.trim()) request = JSON.parse(body);
+                if (!request || typeof request !== "object" || Array.isArray(request)) throw new Error("Request body must be an object");
+              } catch (error) {
+                writeApiResponse(res, 400, { error: sanitizeScanError(error) });
+                return;
+              }
+              try {
+                const result = startNativeScan(request);
+                if (result.conflict) {
+                  writeApiResponse(res, 409, result.state);
+                  return;
+                }
+                writeApiResponse(res, 202, result.state);
+              } catch (error) {
+                writeApiResponse(res, 400, { error: sanitizeScanError(error) });
+              }
+            }
+
+            for (const path of ["/api", "/api/", "/api/scan", "/api/scan/status"]) {
+              try {
+                server.registerPathHandler(path, handleInternalApi);
+              } catch (error) {
+                // Keep the MCP endpoint available if an optional REST route
+                // cannot be registered on a particular Thunderbird build.
+                console.error(`thunderbird-mcp: failed to register ${path}:`, error);
+              }
+            }
+            // END INTERNAL REST API
 
             // BEGIN MCP HTTP HANDLER
             server.registerPathHandler("/", (req, res) => {

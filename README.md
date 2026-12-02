@@ -390,6 +390,18 @@ thunderbird-mcp/
 
 This project uses the [MIT license](LICENSE). The bundled `extension/httpd.sys.mjs` is derived from Mozilla's HTTP server and remains under [MPL-2.0](https://mozilla.org/MPL/2.0/); its license notice is retained in the file.
 
+### Internal scan API
+
+The container exposes an internal-only REST bridge on port `8089`. It is
+reachable by sibling containers on the shared Podman network at `/api` and is
+not published through Caddy. `GET /api/scan/status` returns the last native
+Thunderbird scan timestamp and per-account status. `POST /api/scan` dispatches
+the native **Get New Messages for All Accounts** operation; its optional
+`accountIds` array limits the accounts and `sendUnsent: true` explicitly sends
+the Outbox after dispatch. The extension's own rotating auth token protects
+the hop between the bridge and Thunderbird; `THUNDERBIRD_API_TOKEN` may add a
+second container-network token when configured.
+
 ### Separate agent and Thunderbird containers
 
 Set `THUNDERBIRD_MCP_INLINE_ATTACHMENTS_ONLY=true` on the Node bridge when
