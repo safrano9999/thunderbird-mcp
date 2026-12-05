@@ -61,7 +61,12 @@ const BRIDGE_VERSION = (() => {
     return '0.0.0';
   }
 })();
+const iconPath = path.join(__dirname, "mcp-icon.png");
 const SERVER_INFO = Object.freeze({
+  ...(fs.existsSync(iconPath) ? { icons: [{
+    src: "data:image/png;base64," + fs.readFileSync(iconPath).toString("base64"),
+    mimeType: "image/png",
+  }] } : {}),
   name: 'thunderbird-mcp',
   version: BRIDGE_VERSION,
 });
